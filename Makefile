@@ -2,7 +2,7 @@ SHELL := /bin/bash
 ROOT := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
 .DEFAULT_GOAL := help
-.PHONY: help check render install preflight platform cluster-prep dpf dpu-services hosted injector workers kata deploy-kata-test cleanup-kata-vfs hosted-scc observability status external-reboot
+.PHONY: help check render install preflight platform cluster-prep dpf dpu-services hosted injector workers kata deploy-kata-test cleanup-kata-vfs hosted-scc observability status external-reboot verify reset-dpu-privilege-controls restore-host-trusted-dpus
 
 help:
 	@printf '%s\n' \
@@ -44,11 +44,25 @@ help:
 		'Other:' \
 		'  hosted-scc      apply the hosted SCC by itself; make install does this from workers' \
 		'                  (host-trusted) or right after hosted (zero-trust)' \
-		'  external-reboot Zero Trust only: power-cycle every chassis and clear the' \
+		'  external-reboot Zero Trust only: power-cycle the chassis and clear the' \
 		'                  dpunode-external-reboot-required annotation for any DPUNode that' \
 		'                  needs it right now. make install does this automatically when' \
 		'                  ZT_AUTO_POWER_CYCLE=true; use this target to run it by hand' \
 		'                  otherwise, or to resume an install left waiting on it.' \
+		'  verify          wait until the deployment end state is reached: every DPU in' \
+		'                  phase Ready and (zero-trust) every hosted Node Ready with a' \
+		'                  stable hosted cluster. make install runs it automatically at' \
+		'                  the end of a zero-trust install with ZT_AUTO_POWER_CYCLE=true' \
+		'  reset-dpu-privilege-controls' \
+		'                  Zero Trust only: set granular DPU BMC host privilege controls' \
+		'                  back to Default (and power-cycle the affected chassis) so the' \
+		'                  mlxprivhost host restriction is not rejected. make dpf does' \
+		'                  this automatically; re-run it here after a manual fix' \
+		'  restore-host-trusted-dpus' \
+		'                  host-trusted only: turn host RShim and host privilege back on' \
+		'                  through every known DPU BMC after Zero Trust, then power the' \
+		'                  chassis off so the next power-on applies both. make workers' \
+		'                  does this automatically before BareMetalHost provisioning' \
 		'  render          write rendered manifests to generated/manifests' \
 		'  status          read-only summary of nodes, DPUs, and the hosted provisioner' \
 		'  install         preflight through the phases for the selected DPF_DEPLOYMENT_MODE' \
@@ -110,3 +124,12 @@ status:
 
 external-reboot:
 	bash "$(ROOT)scripts/external-reboot.sh"
+
+verify:
+	bash "$(ROOT)scripts/verify.sh"
+
+reset-dpu-privilege-controls:
+	bash "$(ROOT)scripts/dpu-bmc.sh" reset-privilege-controls
+
+restore-host-trusted-dpus:
+	bash "$(ROOT)scripts/dpu-bmc.sh" restore-host-trusted

@@ -54,6 +54,16 @@ if is_zero_trust; then
     log "Zero Trust mode: skipping injector and workers. DPUs are provisioned directly"
     log "over Redfish/OOB instead of joining as BareMetalHosts (see README.md)."
     wait_zero_trust_external_reboots
+    if [[ "${ZT_AUTO_POWER_CYCLE:-false}" == "true" ]]; then
+      log ""
+      log "Zero Trust mode: verifying the end state (every DPU Ready, every hosted Node Ready)"
+      current_phase="verify"
+      "${scripts}/verify.sh"
+    else
+      log ""
+      log "After the manual chassis power cycle and 'make external-reboot', run 'make verify'"
+      log "to confirm every DPU reached phase Ready and joined the hosted cluster."
+    fi
   fi
 else
   run_phase injector

@@ -16,6 +16,12 @@ if [[ "$WORKER_COUNT" == "0" ]]; then
 fi
 require_workers
 
+# Hardware that last ran Zero Trust has host RShim disabled and the host
+# restricted through the DPU BMC; a host-trusted install needs both turned
+# back on before the DPU OS can be installed from the host over RShim. No-op
+# when no DPU BMC addresses are known and the cluster has no DPUDevices.
+restore_host_trusted_dpus
+
 apply_manifest "$(manifest workers/provisioning.yaml)"
 
 log "Waiting for secret worker-dpu-user-data-managed"

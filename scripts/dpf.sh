@@ -55,6 +55,10 @@ oc get pods -n dpf-operator-system
 if is_zero_trust; then
   configure_zero_trust_bfb_registry
   configure_zero_trust_dpu_inventory
+  # After the inventory exists (scanning mode discovers the DPU BMC addresses
+  # there), reset any granular DPU BMC host privilege control to Default so
+  # the mlxprivhost host restriction is not rejected during provisioning.
+  reset_zero_trust_privilege_controls
 fi
 
 log "DPF operator configured"

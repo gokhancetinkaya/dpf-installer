@@ -134,7 +134,7 @@ load_env() {
     if [[ "$v" =~ ^WORKER_[0-9]+_ ]]; then
       unset "$v"
     fi
-    if [[ "$v" =~ ^DPU[1-9][0-9]*_(SERIAL|BMC_IP)$ ]]; then
+    if [[ "$v" =~ ^DPU[1-9][0-9]*_(SERIAL|BMC_IP|HOST)$ ]]; then
       unset "$v"
     fi
   done
@@ -148,6 +148,8 @@ load_env() {
     value="$(trim "$(strip_quotes "$(trim "${line#*=}")")")"
     export "$key=$value"
   done <"$env_file"
+
+  normalize_dpu_serials
 }
 
 apply_derived() {
@@ -404,23 +406,48 @@ kata_worker_role() {
 # supported model list. No-op when nothing is discovered yet: fresh installs
 # have no DPUDevices at preflight or render time, so the workers phase runs
 # this continuously, where discovery first appears.
+#
+# The port count comes from the dpudevice-num-of-pfs label the dpu-detector
+# sets in host-trusted mode. Zero Trust disables the dpu-detector, so there
+# the count is read through the DPU's own BMC (Redfish Ports collection,
+# counting the eth* network ports and ignoring the BMC's oob0 port); only
+# positive evidence of a non-dual-port DPU fails, and an unreachable BMC is
+# a warning, like check_dpu_hardware_bmc.
 validate_dpu_hardware() {
-  local out line name node ports
+  local out line name node ports bmc_ip
   local -A per_node=()
   command -v oc >/dev/null 2>&1 || return 0
   out="$(oc get dpudevices -n dpf-operator-system \
-    -o jsonpath='{range .items[*]}{.metadata.name}={.metadata.labels.provisioning\.dpu\.nvidia\.com/dpunode-name}={.metadata.labels.provisioning\.dpu\.nvidia\.com/dpudevice-num-of-pfs}{"\n"}{end}' 2>/dev/null)" || return 0
+    -o jsonpath='{range .items[*]}{.metadata.name}={.metadata.labels.provisioning\.dpu\.nvidia\.com/dpunode-name}={.metadata.labels.provisioning\.dpu\.nvidia\.com/dpudevice-num-of-pfs}={.metadata.labels.provisioning\.dpu\.nvidia\.com/dpudevice-bmc-ip}{"\n"}{end}' 2>/dev/null)" || return 0
   [[ -n "$out" ]] || return 0
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     name="${line%%=*}"
     line="${line#*=}"
     node="${line%%=*}"
-    ports="${line##*=}"
+    line="${line#*=}"
+    ports="${line%%=*}"
+    bmc_ip="${line##*=}"
     per_node["$node"]=$(( ${per_node["$node"]:-0} + 1 ))
-    if [[ "$ports" != "2" ]]; then
+    if [[ "$ports" == "2" ]]; then
+      continue
+    fi
+    if ! is_zero_trust; then
       die "DPU ${name} on node ${node} reports ${ports:-an unknown} port count (dpudevice-num-of-pfs). Only dual-port BlueField-3 DPUs are supported (B3240, B3220, or B3210); single-port SKUs such as B3140L are outside the supported model list. Replace the DPU with a supported model."
     fi
+    if [[ -z "$bmc_ip" || -z "${ZT_DPU_BMC_ROOT_PASSWORD:-}" ]]; then
+      log "WARNING: DPU ${name} on node ${node} has no port count yet (no dpudevice-num-of-pfs label); skipping its port check"
+      continue
+    fi
+    ports="$(dpu_bmc_network_port_count "$bmc_ip" || true)"
+    if [[ -z "$ports" ]]; then
+      log "WARNING: the network port count of DPU ${name} (BMC ${bmc_ip}) could not be read; skipping its port check"
+      continue
+    fi
+    if [[ "$ports" != "2" ]]; then
+      die "DPU ${name} on node ${node} reports ${ports} network port(s) through its BMC (Redfish Ports collection). Only dual-port BlueField-3 DPUs are supported (B3240, B3220, or B3210); single-port SKUs such as B3140L are outside the supported model list. Replace the DPU with a supported model."
+    fi
+    log "DPU ${name} on node ${node} has ${ports} network ports through its BMC"
   done <<<"$out"
   for node in "${!per_node[@]}"; do
     if (( per_node["$node"] > 1 )); then
@@ -795,6 +822,32 @@ apply_secret() {
   oc create secret "$@" -n "$ns" --dry-run=client -o yaml | oc apply -f -
 }
 
+# Writes the hosted cluster's admin kubeconfig (from the
+# <HOSTED_CLUSTER_NAME>-admin-kubeconfig secret) into generated/ and prints
+# its path — only the path: this function is called in command substitution,
+# so it must not log to stdout. The secret is looked up in
+# CLUSTERS_NAMESPACE first, then in dpf-operator-system.
+ensure_hosted_kubeconfig() {
+  local hosted_kubeconfig secret_ns ns
+  hosted_kubeconfig="${ROOT}/generated/${HOSTED_CLUSTER_NAME}.kubeconfig"
+  mkdir -p "${ROOT}/generated"
+  chmod 700 "${ROOT}/generated"
+  secret_ns=""
+  for ns in "$CLUSTERS_NAMESPACE" dpf-operator-system; do
+    if oc get secret "${HOSTED_CLUSTER_NAME}-admin-kubeconfig" -n "$ns" >/dev/null 2>&1; then
+      secret_ns="$ns"
+      break
+    fi
+  done
+  [[ -n "$secret_ns" ]] || die "Secret ${HOSTED_CLUSTER_NAME}-admin-kubeconfig was not found in ${CLUSTERS_NAMESPACE} or dpf-operator-system"
+  oc get secret "${HOSTED_CLUSTER_NAME}-admin-kubeconfig" -n "$secret_ns" \
+    -o jsonpath='{.data.kubeconfig}' | base64 -d >"$hosted_kubeconfig"
+  chmod 600 "$hosted_kubeconfig"
+  [[ -s "$hosted_kubeconfig" ]] || die "Secret ${HOSTED_CLUSTER_NAME}-admin-kubeconfig in ${secret_ns} has no kubeconfig data"
+  grep -q 'apiVersion:' "$hosted_kubeconfig" || die "Secret ${HOSTED_CLUSTER_NAME}-admin-kubeconfig in ${secret_ns} did not contain a kubeconfig"
+  printf '%s\n' "$hosted_kubeconfig"
+}
+
 # Helm 4 server-side apply conflicts with another field manager, for example
 # worker-dpu spec.paused. --force-conflicts keeps the chart's value on re-run.
 helm_upgrade() {
@@ -823,12 +876,26 @@ list_dpu_serial_variables() {
   compgen -A variable | grep -E '^DPU[1-9][0-9]*_SERIAL$' | sort -V || true
 }
 
+# Zero Trust DPU serials name DPUDevice/DPUNode objects (dpu-node-<serial>),
+# and DPF derives those names from the lower-cased serial. Normalize every
+# DPU<n>_SERIAL to lowercase so either case works in .env; the upper-case
+# form for DPUDevice.spec.serialNumber is derived in use_dpu.
+normalize_dpu_serials() {
+  local serial_var
+  while IFS= read -r serial_var; do
+    [[ -n "${!serial_var:-}" ]] || continue
+    export "$serial_var=${!serial_var,,}"
+  done < <(list_dpu_serial_variables)
+}
+
 # Exports DPU_SERIAL, DPU_SERIAL_NUMBER, and DPU_BMC_IP for the DPU named by
 # the given DPU<n>_SERIAL variable, for use by manifest() + apply_manifest().
+# The serial is lower-cased (object names use the lower-case form) and
+# upper-cased for DPUDevice.spec.serialNumber.
 use_dpu() {
   local serial_var="$1"
   local bmc_ip_var="${serial_var%_SERIAL}_BMC_IP"
-  export DPU_SERIAL="${!serial_var}"
+  export DPU_SERIAL="${!serial_var,,}"
   export DPU_SERIAL_NUMBER="${DPU_SERIAL^^}"
   export DPU_BMC_IP="${!bmc_ip_var:-}"
 }
@@ -881,21 +948,27 @@ require_zero_trust() {
   # credentials; Zero Trust uses them only to turn the chassis on.
   [[ "${WORKER_COUNT}" =~ ^[0-9]+$ ]] || die "WORKER_COUNT must be a number (got '${WORKER_COUNT}')"
   ((WORKER_COUNT >= 1)) || die "DPF_DEPLOYMENT_MODE=zero-trust requires WORKER_COUNT >= 1. The server BMC powers the chassis the DPU is plugged into. No BareMetalHost is created."
-  local host_index
-  for ((host_index = 1; host_index <= WORKER_COUNT; host_index++)); do
-    load_host_bmc "$host_index"
-    [[ -n "$HOST_BMC_IP" ]] || die "Zero Trust requires the server BMC address for chassis ${host_index} (${HOST_BMC_NAME})"
-    [[ -n "$HOST_BMC_USER" && -n "$HOST_BMC_PASSWORD" ]] || die "Zero Trust requires the server BMC user and password for chassis ${host_index} (${HOST_BMC_NAME})"
-    valid_ipv4 "$HOST_BMC_IP" || die "Server BMC address for ${HOST_BMC_NAME} is not a valid IPv4 address: ${HOST_BMC_IP}"
-  done
+  require_host_bmc_inventory
 
   local serial_var serial seen_serials=" "
   while IFS= read -r serial_var; do
     serial="${!serial_var}"
     [[ -n "$serial" ]] || continue
-    [[ "$serial" =~ [[:upper:]] ]] && die "${serial_var} must be lowercase (got '${serial}')"
     [[ "$seen_serials" == *" ${serial} "* ]] && die "${serial_var} duplicates another DPU serial: ${serial}"
     seen_serials+="${serial} "
+  done < <(list_dpu_serial_variables)
+
+  # Optional: DPU<n>_HOST maps DPU n to the chassis (WORKER index) it sits
+  # in, so the reboot and host-privilege automation power-cycle only that
+  # chassis instead of every configured one.
+  local host_var host_index
+  while IFS= read -r serial_var; do
+    [[ -n "${!serial_var}" ]] || continue
+    host_var="${serial_var%_SERIAL}_HOST"
+    [[ -n "${!host_var:-}" ]] || continue
+    host_index="${!host_var}"
+    [[ "$host_index" =~ ^[0-9]+$ ]] || die "${host_var} must be a chassis number between 1 and ${WORKER_COUNT} (got '${host_index}')"
+    ((host_index >= 1 && host_index <= WORKER_COUNT)) || die "${host_var} must be a chassis number between 1 and ${WORKER_COUNT} (got '${host_index}')"
   done < <(list_dpu_serial_variables)
 
   if [[ "$ZT_DPU_DISCOVERY_MODE" == "static" ]]; then
@@ -941,24 +1014,35 @@ load_host_bmc() {
   export HOST_BMC_NAME HOST_BMC_IP HOST_BMC_USER HOST_BMC_PASSWORD
 }
 
-# Performs one Redfish request against the server BMC in HOST_BMC_*.
-# Prints the response body, then a line with the HTTP status code.
-host_bmc_redfish() {
-  local method="$1" url="$2" data="${3:-}"
-  local cfg out
-  command -v curl >/dev/null 2>&1 || die "curl is required to power the server chassis through its BMC"
-  command -v python3 >/dev/null 2>&1 || die "python3 is required to read the server BMC Redfish response"
+# Requires the server BMC address, user, and password for every chassis
+# 1..WORKER_COUNT. Used by Zero Trust (chassis power and reboot automation)
+# and by restore-host-trusted-dpus.
+require_host_bmc_inventory() {
+  local host_index
+  [[ "$WORKER_COUNT" =~ ^[0-9]+$ ]] || die "WORKER_COUNT must be a number (got '${WORKER_COUNT}')"
+  ((WORKER_COUNT >= 1)) || die "WORKER_COUNT must be at least 1"
+  for ((host_index = 1; host_index <= WORKER_COUNT; host_index++)); do
+    load_host_bmc "$host_index"
+    [[ -n "$HOST_BMC_IP" ]] || die "Requires the server BMC address for chassis ${host_index} (${HOST_BMC_NAME})"
+    [[ -n "$HOST_BMC_USER" && -n "$HOST_BMC_PASSWORD" ]] || die "Requires the server BMC user and password for chassis ${host_index} (${HOST_BMC_NAME})"
+    valid_ipv4 "$HOST_BMC_IP" || die "Server BMC address for ${HOST_BMC_NAME} is not a valid IPv4 address: ${HOST_BMC_IP}"
+  done
+}
+
+# Performs one Redfish request against a BMC. Prints the response body, then
+# a line with the HTTP status code. Credentials go through a 0600 curl config
+# file so they never appear in a process listing.
+bmc_redfish() {
+  local user="$1" password="$2" method="$3" url="$4" data="${5:-}"
+  local cfg out escaped
+  command -v curl >/dev/null 2>&1 || die "curl is required to talk to a BMC over Redfish"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to read BMC Redfish responses"
+  [[ "$password" != *$'\n'* && "$password" != *$'\r'* ]] || die "A BMC password must not contain a line break"
   cfg="$(mktemp)"
   chmod 600 "$cfg"
-  export HOST_BMC_CURL_CONFIG="$cfg"
-  python3 - <<'PY'
-import os
-path = os.environ["HOST_BMC_CURL_CONFIG"]
-def esc(value):
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-with open(path, "w") as fh:
-    fh.write('user = "%s:%s"\n' % (esc(os.environ["HOST_BMC_USER"]), esc(os.environ["HOST_BMC_PASSWORD"])))
-PY
+  escaped="${password//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  printf 'user = "%s:%s"\n' "$user" "$escaped" >"$cfg"
   if [[ -n "$data" ]]; then
     out="$(curl -sk --config "$cfg" --connect-timeout 8 --max-time 20 \
       -X "$method" -H 'Content-Type: application/json' --data "$data" \
@@ -971,114 +1055,751 @@ PY
   printf '%s\n' "$out"
 }
 
-host_bmc_redfish_code() {
+# Performs one Redfish request against the server chassis BMC in HOST_BMC_*.
+host_bmc_redfish() {
+  bmc_redfish "$HOST_BMC_USER" "$HOST_BMC_PASSWORD" "$@"
+}
+
+# Performs one Redfish request against a DPU BMC, authenticating as root
+# with ZT_DPU_BMC_ROOT_PASSWORD.
+dpu_bmc_redfish() {
+  [[ -n "${ZT_DPU_BMC_ROOT_PASSWORD:-}" ]] || die "ZT_DPU_BMC_ROOT_PASSWORD is required for DPU BMC access"
+  bmc_redfish root "$ZT_DPU_BMC_ROOT_PASSWORD" "$@"
+}
+
+bmc_redfish_code() {
   printf '%s\n' "${1##*$'\n'}"
 }
 
-host_bmc_redfish_body() {
+bmc_redfish_body() {
   local response="$1"
   printf '%s\n' "${response%$'\n'*}"
+}
+
+# Prints "<name> (<ip>)" for chassis n, from the WORKER_<n>_BMC_* variables.
+host_bmc_label() {
+  load_host_bmc "$1"
+  printf '%s (%s)' "$HOST_BMC_NAME" "$HOST_BMC_IP"
+}
+
+# Prints the Redfish path of the first ComputerSystem of a server chassis.
+# Dies when the BMC cannot be reached or lists no computer system.
+chassis_system_path() {
+  local host_index="$1"
+  load_host_bmc "$host_index"
+  local response code body system_path
+  response="$(host_bmc_redfish GET "https://${HOST_BMC_IP}/redfish/v1/Systems")"
+  code="$(bmc_redfish_code "$response")"
+  body="$(bmc_redfish_body "$response")"
+  [[ "$code" =~ ^2 ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) Redfish /Systems returned HTTP ${code}"
+  system_path="$(printf '%s\n' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); m=d.get("Members") or []; print(m[0].get("@odata.id","") if m else "")')"
+  [[ -n "$system_path" ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) Redfish /Systems has no computer system"
+  printf '%s\n' "$system_path"
+}
+
+# Prints the PowerState (On/Off/...) of a server chassis, or nothing when it
+# cannot be read.
+chassis_power_state() {
+  local host_index="$1"
+  load_host_bmc "$host_index"
+  local system_path response body state
+  system_path="$(chassis_system_path "$host_index")"
+  response="$(host_bmc_redfish GET "https://${HOST_BMC_IP}${system_path}")"
+  body="$(bmc_redfish_body "$response")"
+  state="$(printf '%s\n' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("PowerState",""))' 2>/dev/null || true)"
+  printf '%s' "$state"
+}
+
+# Sends one Redfish ResetType (On, PowerCycle, GracefulShutdown, ForceOff,
+# ...) to a server chassis. Dies when the BMC cannot be reached or rejects
+# the request.
+chassis_reset() {
+  local host_index="$1" reset_type="$2"
+  load_host_bmc "$host_index"
+  local system_path response code body reset_path
+  system_path="$(chassis_system_path "$host_index")"
+  response="$(host_bmc_redfish GET "https://${HOST_BMC_IP}${system_path}")"
+  code="$(bmc_redfish_code "$response")"
+  body="$(bmc_redfish_body "$response")"
+  [[ "$code" =~ ^2 ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) Redfish ${system_path} returned HTTP ${code}"
+  reset_path="$(printf '%s\n' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(((d.get("Actions") or {}).get("#ComputerSystem.Reset") or {}).get("target",""))')"
+  [[ -n "$reset_path" ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) has no Redfish reset action"
+  log "Sending ${reset_type} to server chassis $(host_bmc_label "$host_index")"
+  response="$(host_bmc_redfish POST "https://${HOST_BMC_IP}${reset_path}" "{\"ResetType\":\"${reset_type}\"}")"
+  code="$(bmc_redfish_code "$response")"
+  [[ "$code" =~ ^2 ]] || die "${reset_type} request to server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) returned HTTP ${code}"
+}
+
+# Polls a chassis PowerState until it matches `want`, up to `timeout_s`
+# seconds. Returns 1 (does not die) on timeout so callers can fall back to
+# another reset type.
+chassis_wait_state() {
+  local host_index="$1" want="$2" timeout_s="$3"
+  local start=$SECONDS state=""
+  while [[ "$state" != "$want" ]]; do
+    if ((SECONDS - start >= timeout_s)); then
+      log "WARNING: server chassis $(host_bmc_label "$host_index") did not reach ${want} within ${timeout_s}s (last state ${state:-unknown})"
+      return 1
+    fi
+    sleep 5
+    state="$(chassis_power_state "$host_index")"
+  done
+  log "Server chassis $(host_bmc_label "$host_index") is ${state}"
+  return 0
 }
 
 # Powers on every configured server chassis, then waits until each static
 # DPU BMC answers. Already-on chassis are left alone. No BareMetalHost is created.
 power_on_zero_trust_hosts() {
-  local host_index start response code body system_path reset_path state serial_var serial bmc_ip
-  log "Ensuring ${WORKER_COUNT} server chassis powered on for Zero Trust"
+  local host_index state powered_any=false
+  log "Ensuring ${WORKER_COUNT} server chassis powered on"
   for ((host_index = 1; host_index <= WORKER_COUNT; host_index++)); do
-    load_host_bmc "$host_index"
-    response="$(host_bmc_redfish GET "https://${HOST_BMC_IP}/redfish/v1/Systems")"
-    code="$(host_bmc_redfish_code "$response")"
-    body="$(host_bmc_redfish_body "$response")"
-    [[ "$code" =~ ^2 ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) Redfish /Systems returned HTTP ${code}"
-    system_path="$(printf '%s\n' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); m=d.get("Members") or []; print(m[0].get("@odata.id","") if m else "")')"
-    [[ -n "$system_path" ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) Redfish /Systems has no computer system"
-    response="$(host_bmc_redfish GET "https://${HOST_BMC_IP}${system_path}")"
-    code="$(host_bmc_redfish_code "$response")"
-    body="$(host_bmc_redfish_body "$response")"
-    [[ "$code" =~ ^2 ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) Redfish ${system_path} returned HTTP ${code}"
-    state="$(printf '%s\n' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("PowerState",""))')"
+    state="$(chassis_power_state "$host_index")"
     if [[ "$state" == "On" ]]; then
-      log "Server chassis ${HOST_BMC_NAME} (${HOST_BMC_IP}) is already powered on"
+      log "Server chassis $(host_bmc_label "$host_index") is already powered on"
       continue
     fi
-    reset_path="$(printf '%s\n' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(((d.get("Actions") or {}).get("#ComputerSystem.Reset") or {}).get("target",""))')"
-    [[ -n "$reset_path" ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) has no Redfish power-on action"
-    log "Powering on server chassis ${HOST_BMC_NAME} (${HOST_BMC_IP}), current state ${state:-unknown}"
-    response="$(host_bmc_redfish POST "https://${HOST_BMC_IP}${reset_path}" '{"ResetType":"On"}')"
-    code="$(host_bmc_redfish_code "$response")"
-    [[ "$code" =~ ^2 ]] || die "Power-on request to server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) returned HTTP ${code}"
-    start=$SECONDS
-    while [[ "$state" != "On" ]]; do
-      if ((SECONDS - start >= WAIT_SHORT)); then
-        die "Timed out after ${WAIT_SHORT}s waiting for server chassis ${HOST_BMC_NAME} (${HOST_BMC_IP}) to power on (last state ${state:-unknown})"
-      fi
-      sleep 5
-      response="$(host_bmc_redfish GET "https://${HOST_BMC_IP}${system_path}")"
-      body="$(host_bmc_redfish_body "$response")"
-      state="$(printf '%s\n' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("PowerState",""))' 2>/dev/null || true)"
-    done
-    log "Server chassis ${HOST_BMC_NAME} (${HOST_BMC_IP}) is powered on"
+    log "Powering on server chassis $(host_bmc_label "$host_index"), current state ${state:-unknown}"
+    chassis_reset "$host_index" On
+    chassis_wait_state "$host_index" On "$WAIT_SHORT" \
+      || die "Timed out waiting for server chassis $(host_bmc_label "$host_index") to power on"
+    powered_any=true
   done
 
-  wait_zero_trust_dpu_bmcs_reachable "powering on the server chassis"
+  # Only wait for the DPU BMCs when a chassis actually transitioned from off
+  # to on. On re-runs every chassis is already on and DPF may be
+  # mid-provisioning, when the DPU BMC Redfish service can be busy or the
+  # BMC briefly unreachable while the DPU is being reset — a healthy install
+  # must not fail over that.
+  if [[ "$powered_any" == true ]]; then
+    wait_zero_trust_dpu_bmcs_reachable "powering on the server chassis"
+  fi
 }
 
-# Waits for each statically configured DPU BMC to answer. Used after a
-# chassis power-on or power-cycle. No-op in scanning mode, where BMC IPs
-# aren't known individually, and silently skipped if curl is unavailable.
-wait_zero_trust_dpu_bmcs_reachable() {
-  local after="${1:-the chassis power event}"
-  local serial_var serial bmc_ip start
+# Writes a curl config file (0600) with the DPU BMC root credentials into
+# the DPU_BMC_CURL_CONFIG variable, so credentials never appear on a command
+# line. Never call this inside command substitution: the file must outlive
+# the call. In the main shell the files are removed by an EXIT trap (only
+# when no trap exists yet); in a subshell, e.g. when wait_dpu_bmcs_reachable
+# runs on the right side of a pipe, the trap fires when that subshell exits.
+ZT_DPU_CURL_CONFIGS=()
+DPU_BMC_CURL_CONFIG=""
+dpu_bmc_curl_config() {
+  local escaped
+  [[ -n "${ZT_DPU_BMC_ROOT_PASSWORD:-}" ]] || die "ZT_DPU_BMC_ROOT_PASSWORD is required for DPU BMC access"
+  [[ "$ZT_DPU_BMC_ROOT_PASSWORD" != *$'\n'* && "$ZT_DPU_BMC_ROOT_PASSWORD" != *$'\r'* ]] \
+    || die "ZT_DPU_BMC_ROOT_PASSWORD must not contain a line break"
+  DPU_BMC_CURL_CONFIG="$(mktemp)"
+  chmod 600 "$DPU_BMC_CURL_CONFIG"
+  escaped="${ZT_DPU_BMC_ROOT_PASSWORD//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  printf 'user = "root:%s"\n' "$escaped" >"$DPU_BMC_CURL_CONFIG"
+  if ((BASHPID == $$)); then
+    ZT_DPU_CURL_CONFIGS+=("$DPU_BMC_CURL_CONFIG")
+    if ((${#ZT_DPU_CURL_CONFIGS[@]} == 1)) && [[ -z "$(trap -p EXIT)" ]]; then
+      trap 'rm -f -- "${ZT_DPU_CURL_CONFIGS[@]}"' EXIT
+    fi
+  else
+    trap 'rm -f -- "$DPU_BMC_CURL_CONFIG"' EXIT
+  fi
+}
 
-  [[ "$ZT_DPU_DISCOVERY_MODE" == "static" ]] || return 0
+# Probes a DPU BMC Redfish endpoint and prints the HTTP status code, or
+# nothing when the BMC did not answer at all. Any HTTP answer counts as the
+# BMC being up: during BFB installation and DPU resets the Redfish service
+# can reply with a busy error while the BMC itself is reachable.
+dpu_bmc_probe() {
+  local cfg="$1" bmc_ip="$2" code
+  code="$(curl -sk --config "$cfg" --connect-timeout 5 --max-time 10 -o /dev/null \
+    -w '%{http_code}' "https://${bmc_ip}/redfish/v1/Systems/Bluefield" || true)"
+  [[ -n "$code" && "$code" != "000" ]] && printf '%s' "$code"
+  return 0
+}
+
+# Waits for each DPU BMC address read on stdin to answer Redfish. Used after
+# a chassis power event. Any HTTP answer counts (see dpu_bmc_probe).
+# Silently skipped if curl is unavailable.
+wait_dpu_bmcs_reachable() {
+  local after="${1:-the chassis power event}"
+  local bmc_ip start cfg code
   command -v curl >/dev/null 2>&1 || return 0
+  dpu_bmc_curl_config
+  cfg="$DPU_BMC_CURL_CONFIG"
   log "Waiting up to ${WAIT_MEDIUM}s for each DPU BMC to answer after ${after}"
-  while IFS= read -r serial_var; do
-    serial="${!serial_var}"
-    [[ -n "$serial" ]] || continue
-    bmc_ip="${serial_var%_SERIAL}_BMC_IP"
-    bmc_ip="${!bmc_ip}"
+  while IFS= read -r bmc_ip; do
+    [[ -n "$bmc_ip" ]] || continue
     start=$SECONDS
-    while ! curl -k -u "root:${ZT_DPU_BMC_ROOT_PASSWORD}" -s -o /dev/null -f \
-      --connect-timeout 5 --max-time 10 \
-      "https://${bmc_ip}/redfish/v1/Systems/Bluefield"; do
+    code="$(dpu_bmc_probe "$cfg" "$bmc_ip")"
+    while [[ -z "$code" ]]; do
       if ((SECONDS - start >= WAIT_MEDIUM)); then
-        die "DPU ${serial} Redfish endpoint ${bmc_ip} did not answer within ${WAIT_MEDIUM}s of ${after}"
+        die "DPU BMC ${bmc_ip} did not answer within ${WAIT_MEDIUM}s of ${after}"
       fi
       sleep 10
+      code="$(dpu_bmc_probe "$cfg" "$bmc_ip")"
     done
-    log "DPU ${serial} Redfish endpoint ${bmc_ip} is reachable"
-  done < <(list_dpu_serial_variables)
+    if [[ "$code" =~ ^2 ]]; then
+      log "DPU BMC ${bmc_ip} is reachable"
+    else
+      log "DPU BMC ${bmc_ip} answered HTTP ${code} (Redfish busy); treating it as reachable"
+    fi
+  done
+  rm -f "$cfg"
 }
 
-# Power-cycles every configured server chassis, regardless of current state.
-# Used to satisfy a DPUNode's external-reboot requirement; see
-# wait_zero_trust_external_reboots. Unlike power_on_zero_trust_hosts, this
-# does not skip chassis that are already on: a cycle is the point.
-power_cycle_zero_trust_hosts() {
-  local host_index response code body system_path reset_path
-  log "Power-cycling ${WORKER_COUNT} server chassis to apply pending DPU firmware config"
-  for ((host_index = 1; host_index <= WORKER_COUNT; host_index++)); do
-    load_host_bmc "$host_index"
-    response="$(host_bmc_redfish GET "https://${HOST_BMC_IP}/redfish/v1/Systems")"
-    code="$(host_bmc_redfish_code "$response")"
-    body="$(host_bmc_redfish_body "$response")"
-    [[ "$code" =~ ^2 ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) Redfish /Systems returned HTTP ${code}"
-    system_path="$(printf '%s\n' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); m=d.get("Members") or []; print(m[0].get("@odata.id","") if m else "")')"
-    [[ -n "$system_path" ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) Redfish /Systems has no computer system"
-    response="$(host_bmc_redfish GET "https://${HOST_BMC_IP}${system_path}")"
-    code="$(host_bmc_redfish_code "$response")"
-    body="$(host_bmc_redfish_body "$response")"
-    [[ "$code" =~ ^2 ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) Redfish ${system_path} returned HTTP ${code}"
-    reset_path="$(printf '%s\n' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(((d.get("Actions") or {}).get("#ComputerSystem.Reset") or {}).get("target",""))')"
-    [[ -n "$reset_path" ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) has no Redfish reset action"
-    log "Power-cycling server chassis ${HOST_BMC_NAME} (${HOST_BMC_IP})"
-    response="$(host_bmc_redfish POST "https://${HOST_BMC_IP}${reset_path}" '{"ResetType":"PowerCycle"}')"
-    code="$(host_bmc_redfish_code "$response")"
-    [[ "$code" =~ ^2 ]] || die "PowerCycle request to server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) returned HTTP ${code}"
+# Waits until each statically configured DPU BMC answers. No-op in scanning
+# mode, where BMC IPs aren't known individually.
+wait_zero_trust_dpu_bmcs_reachable() {
+  [[ "$ZT_DPU_DISCOVERY_MODE" == "static" ]] || return 0
+  list_zero_trust_dpu_bmc_ips | wait_dpu_bmcs_reachable "${1:-the chassis power event}"
+}
+
+# Power-cycles the given server chassis indexes, regardless of current
+# state. Used to satisfy a DPUNode's external-reboot requirement and to
+# apply DPU host privilege control changes. Callers wait for whatever BMCs
+# they need afterwards.
+power_cycle_zero_trust_chassis() {
+  local host_index
+  (($# > 0)) || die "power_cycle_zero_trust_chassis requires at least one chassis index"
+  log "Power-cycling server chassis $* to apply pending DPU firmware config"
+  for host_index in "$@"; do
+    chassis_reset "$host_index" PowerCycle
   done
-  wait_zero_trust_dpu_bmcs_reachable "the chassis power cycle"
+}
+
+# Powers off one server chassis: a graceful ACPI shutdown first, then a hard
+# power off when the graceful shutdown does not complete.
+chassis_power_off() {
+  local host_index="$1" state
+  state="$(chassis_power_state "$host_index")"
+  if [[ "$state" == "Off" ]]; then
+    log "Server chassis $(host_bmc_label "$host_index") is already powered off"
+    return 0
+  fi
+  log "Requesting a graceful shutdown of server chassis $(host_bmc_label "$host_index")"
+  chassis_reset "$host_index" GracefulShutdown
+  if chassis_wait_state "$host_index" Off 120; then
+    return 0
+  fi
+  log "Powering off server chassis $(host_bmc_label "$host_index")"
+  chassis_reset "$host_index" ForceOff
+  chassis_wait_state "$host_index" Off 60 \
+    || die "Server chassis $(host_bmc_label "$host_index") did not power off"
+}
+
+# Powers off every configured server chassis. Used when leaving Zero Trust:
+# the next power-on applies the restored host RShim and host privilege
+# settings written through the DPU BMCs.
+power_off_zero_trust_hosts() {
+  local host_index
+  log "Powering off ${WORKER_COUNT} server chassis"
+  for ((host_index = 1; host_index <= WORKER_COUNT; host_index++)); do
+    chassis_power_off "$host_index"
+  done
+}
+
+# Prints the DPU BMC addresses this install knows about, one per line: the
+# static DPU<n>_BMC_IP inventory, plus (outside static mode) the DPUDevices
+# already discovered in the cluster.
+list_zero_trust_dpu_bmc_ips() {
+  local serial_var bmc_ip_var bmc_ip
+  while IFS= read -r serial_var; do
+    [[ -n "${!serial_var:-}" ]] || continue
+    bmc_ip_var="${serial_var%_SERIAL}_BMC_IP"
+    bmc_ip="${!bmc_ip_var:-}"
+    [[ -n "$bmc_ip" ]] && printf '%s\n' "$bmc_ip"
+  done < <(list_dpu_serial_variables)
+  if [[ "${ZT_DPU_DISCOVERY_MODE:-}" != "static" ]]; then
+    oc get dpudevices.provisioning.dpu.nvidia.com -n dpf-operator-system \
+      -o jsonpath='{range .items[*]}{.spec.bmcIp}{"\n"}{end}' 2>/dev/null || true
+  fi
+}
+
+# Prints the chassis index (DPU<n>_HOST) the given DPU serial is plugged
+# into, or nothing when it has no mapping.
+chassis_index_for_serial() {
+  local serial="$1" serial_var host_var
+  while IFS= read -r serial_var; do
+    [[ -n "${!serial_var}" ]] || continue
+    [[ "${!serial_var}" == "$serial" ]] || continue
+    host_var="${serial_var%_SERIAL}_HOST"
+    printf '%s' "${!host_var:-}"
+    return 0
+  done < <(list_dpu_serial_variables)
+  return 0
+}
+
+# Prints the chassis index (DPU<n>_HOST) the given DPU BMC IP is plugged
+# into, or nothing when it has no mapping.
+chassis_index_for_dpu_bmc_ip() {
+  local bmc_ip="$1" serial_var bmc_ip_var
+  while IFS= read -r serial_var; do
+    [[ -n "${!serial_var}" ]] || continue
+    bmc_ip_var="${serial_var%_SERIAL}_BMC_IP"
+    [[ "${!bmc_ip_var:-}" == "$bmc_ip" ]] || continue
+    chassis_index_for_serial "${!serial_var}"
+    return 0
+  done < <(list_dpu_serial_variables)
+  return 0
+}
+
+# Prints the unique chassis indexes for the DPUNode names (dpu-node-<serial>)
+# read on stdin, one per line, or nothing when any of them has no DPU<n>_HOST
+# mapping. Callers fall back to power-cycling every configured chassis.
+chassis_indexes_for_dpu_nodes() {
+  local dpu_node serial index out=""
+  local -A seen=()
+  while IFS= read -r dpu_node; do
+    [[ -n "$dpu_node" ]] || continue
+    serial="${dpu_node#dpu-node-}"
+    index="$(chassis_index_for_serial "$serial")"
+    if [[ -z "$index" ]]; then
+      # Nothing at all: a partial answer would power-cycle the wrong subset.
+      return 1
+    fi
+    [[ -n "${seen[$index]:-}" ]] && continue
+    seen[$index]=1
+    out+="${index}"$'\n'
+  done
+  [[ -n "$out" ]] && printf '%s' "$out"
+  return 0
+}
+
+# DPU BMC Redfish path for host RShim state (BlueField-3, all firmware
+# generations).
+ZT_HOST_RSHIM_PATH="redfish/v1/Systems/Bluefield/Oem/Nvidia"
+ZT_HOST_RSHIM_SET_PATH="${ZT_HOST_RSHIM_PATH}/Actions/HostRshim.Set"
+# Host privilege controls live at different Redfish locations across DPU BMC
+# firmware generations; both expose the same eight granular controls:
+# - "config" (older): HostPrivilegeConfig (plus /Settings for pending
+#   values) under the network adapter, a PrivilegeSettings map with a
+#   PrivilegeMode preset, written with PATCH.
+# - "external" (newer): Connectx/ExternalHostPrivileges under the OEM
+#   computer system, an ExternalHostPrivilege map of HostPriv* keys, written
+#   by POSTing the ExternalHostPrivilege.Set action.
+ZT_PRIVILEGE_CONFIG_PATH="redfish/v1/Chassis/Card1/NetworkAdapters/NvidiaNetworkAdapter/Oem/Nvidia/HostPrivilegeConfig"
+ZT_PRIVILEGE_EXTERNAL_PATH="redfish/v1/Systems/Bluefield/Oem/Nvidia/Connectx/ExternalHostPrivileges"
+
+# Prints the host privilege schema ("config" or "external") a DPU BMC
+# firmware uses, or nothing when the firmware exposes no host privilege
+# controls. Returns 1 when a privilege document cannot be read (BMC
+# unreachable, credentials rejected), which callers treat as fatal. Warnings
+# go to stderr: this function is called in command substitution, so its
+# stdout must carry only the schema.
+dpu_bmc_privilege_schema() {
+  local bmc_ip="$1" response code
+  response="$(dpu_bmc_redfish GET "https://${bmc_ip}/${ZT_PRIVILEGE_CONFIG_PATH}")"
+  code="$(bmc_redfish_code "$response")"
+  if [[ "$code" =~ ^2 ]]; then
+    printf 'config\n'
+    return 0
+  fi
+  if [[ "$code" != "404" ]]; then
+    printf 'WARNING: DPU BMC %s: host privilege document %s returned HTTP %s\n' "$bmc_ip" "$ZT_PRIVILEGE_CONFIG_PATH" "${code:-no answer}" >&2
+    return 1
+  fi
+  response="$(dpu_bmc_redfish GET "https://${bmc_ip}/${ZT_PRIVILEGE_EXTERNAL_PATH}")"
+  code="$(bmc_redfish_code "$response")"
+  if [[ "$code" =~ ^2 ]]; then
+    printf 'external\n'
+    return 0
+  fi
+  if [[ "$code" != "404" ]]; then
+    printf 'WARNING: DPU BMC %s: host privilege document %s returned HTTP %s\n' "$bmc_ip" "$ZT_PRIVILEGE_EXTERNAL_PATH" "${code:-no answer}" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Prints the Redfish path of a host privilege document for a firmware
+# schema: "force" is the document in force, "settings" the pending one.
+# Newer firmware has no separate pending document, so both kinds read the
+# same resource.
+dpu_bmc_privilege_path() {
+  local schema="$1" kind="$2"
+  case "$schema" in
+    config)
+      if [[ "$kind" == "settings" ]]; then
+        printf '%s/Settings' "$ZT_PRIVILEGE_CONFIG_PATH"
+      else
+        printf '%s' "$ZT_PRIVILEGE_CONFIG_PATH"
+      fi
+      ;;
+    external)
+      printf '%s' "$ZT_PRIVILEGE_EXTERNAL_PATH"
+      ;;
+  esac
+}
+
+# Prints the JSON key holding the granular controls for a firmware schema.
+dpu_bmc_privilege_container() {
+  case "$1" in
+    config) printf 'PrivilegeSettings' ;;
+    external) printf 'ExternalHostPrivilege' ;;
+  esac
+}
+
+# Prints the comma-separated granular control keys for a firmware schema.
+# The documents also carry non-control fields (a PrivilegeMode preset, bool
+# flags), so only these keys are compared.
+dpu_bmc_privilege_keys() {
+  case "$1" in
+    config) printf 'FirmwareUpdate,FlashAccess,GlobalParametersAccess,HostParametersAccess,InternalCPUAccess,NicReset,PccUpdate,PortAccess' ;;
+    external) printf 'HostPrivFwUpdate,HostPrivFlashAccess,HostPrivNicReset,HostPrivNvGlobal,HostPrivNvHost,HostPrivNvInternalCpu,HostPrivNvPort,HostPrivPccUpdate' ;;
+  esac
+}
+
+# Prints the number of network ports (eth*) of a DPU's adapter, read through
+# the DPU BMC's Redfish Ports collection, or nothing when it cannot be read.
+# The collection also lists the BMC's out-of-band management port (oob0),
+# which is not a network port. Used by validate_dpu_hardware in Zero Trust
+# mode, where the dpu-detector that sets the dpudevice-num-of-pfs label is
+# disabled.
+dpu_bmc_network_port_count() {
+  local bmc_ip="$1" response code body
+  response="$(dpu_bmc_redfish GET "https://${bmc_ip}/redfish/v1/Chassis/Card1/NetworkAdapters/NvidiaNetworkAdapter/Ports")"
+  code="$(bmc_redfish_code "$response")"
+  [[ "$code" =~ ^2 ]] || return 1
+  body="$(bmc_redfish_body "$response")"
+  printf '%s\n' "$body" | python3 -c '
+import json, sys
+try:
+    members = json.load(sys.stdin).get("Members") or []
+except Exception:
+    sys.exit(1)
+eth = [m for m in members if str(m.get("@odata.id", "")).rsplit("/", 1)[-1].startswith("eth")]
+if not eth:
+    sys.exit(1)
+print(len(eth))
+' 2>/dev/null
+}
+
+# Prints one dotted key's value from a JSON document on a DPU BMC, or
+# nothing when the document or key is unreadable.
+dpu_bmc_redfish_value() {
+  local bmc_ip="$1" path="$2" key="$3"
+  local response code body
+  response="$(dpu_bmc_redfish GET "https://${bmc_ip}/${path}")"
+  code="$(bmc_redfish_code "$response")"
+  body="$(bmc_redfish_body "$response")"
+  [[ "$code" =~ ^2 ]] || return 1
+  printf '%s\n' "$body" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+for part in sys.argv[1].split("."):
+    d = d.get(part) if isinstance(d, dict) else None
+    if d is None:
+        sys.exit(1)
+print(d)
+' "$key" 2>/dev/null
+}
+
+# Prints the granular host privilege controls of a DPU BMC whose value
+# matches the comparison ("enabled", "not_default", or "not_enabled"), comma
+# separated, or "none". Prints nothing when the document is unreadable.
+dpu_bmc_host_privilege_controls() {
+  local bmc_ip="$1" schema="$2" kind="$3" compare="$4"
+  local path container keys response code body
+  path="$(dpu_bmc_privilege_path "$schema" "$kind")"
+  container="$(dpu_bmc_privilege_container "$schema")"
+  keys="$(dpu_bmc_privilege_keys "$schema")"
+  response="$(dpu_bmc_redfish GET "https://${bmc_ip}/${path}")"
+  code="$(bmc_redfish_code "$response")"
+  body="$(bmc_redfish_body "$response")"
+  [[ "$code" =~ ^2 ]] || return 1
+  printf '%s\n' "$body" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+keys = sys.argv[3].split(",")
+s = d.get(sys.argv[2])
+if not isinstance(s, dict) or any(not isinstance(s.get(k), str) for k in keys):
+    sys.exit(1)
+compare = sys.argv[1]
+match = []
+for key in keys:
+    if compare == "enabled":
+        ok = s[key] == "Enabled"
+    elif compare == "not_default":
+        ok = s[key] != "Default"
+    else:
+        ok = s[key] != "Enabled"
+    if ok:
+        match.append(key)
+print(",".join(match) if match else "none")
+' "$compare" "$container" "$keys" 2>/dev/null
+}
+
+# Sends a JSON body with METHOD to a DPU BMC path. Returns 1 (does not die)
+# on anything but a 2xx answer so callers can collect failures.
+dpu_bmc_redfish_write() {
+  local method="$1" url="$2" body="$3"
+  local response code
+  response="$(dpu_bmc_redfish "$method" "$url" "$body")"
+  code="$(bmc_redfish_code "$response")"
+  if [[ "$code" =~ ^2 ]]; then
+    return 0
+  fi
+  log "WARNING: ${method} ${url} returned HTTP ${code:-no answer}"
+  return 1
+}
+
+# Body that resets every granular host privilege control to Default while
+# keeping the host at the Privileged preset, for older (config-schema) DPU
+# BMC firmware; see reset_zero_trust_privilege_controls.
+ZT_HOST_PRIVILEGE_DEFAULT_BODY='{"PrivilegeSettings":{"FirmwareUpdate":"Default","FlashAccess":"Default","GlobalParametersAccess":"Default","HostParametersAccess":"Default","InternalCPUAccess":"Default","NicReset":"Default","PccUpdate":"Default","PortAccess":"Default","HostPrivilegeLevel":"Privileged","ManagementInterfaceEnabled":true,"PortOwnerEnabled":true,"ReadCountersEnabled":true,"TracerEnabled":true}}'
+
+# Requests every granular host privilege control on a DPU BMC be set to the
+# given value ("Default" or "Enabled"). Older (config-schema) firmware is
+# written by PATCHing the HostPrivilegeConfig Settings document (Default
+# sends the full reset body; Enabled sends the Privileged preset). Newer
+# (external-schema) firmware is written by POSTing the
+# ExternalHostPrivilege.Set action with every control. Returns 1 (does not
+# die) on failure so callers can collect failures.
+dpu_bmc_request_privilege_controls() {
+  local bmc_ip="$1" schema="$2" value="$3"
+  local response code out target json
+  case "$schema" in
+    config)
+      if [[ "$value" == "Default" ]]; then
+        dpu_bmc_redfish_write PATCH "https://${bmc_ip}/${ZT_PRIVILEGE_CONFIG_PATH}/Settings" "$ZT_HOST_PRIVILEGE_DEFAULT_BODY"
+      else
+        dpu_bmc_redfish_write PATCH "https://${bmc_ip}/${ZT_PRIVILEGE_CONFIG_PATH}/Settings" '{"PrivilegeMode":"Privileged"}'
+      fi
+      ;;
+    external)
+      response="$(dpu_bmc_redfish GET "https://${bmc_ip}/${ZT_PRIVILEGE_EXTERNAL_PATH}")"
+      code="$(bmc_redfish_code "$response")"
+      [[ "$code" =~ ^2 ]] || return 1
+      out="$(printf '%s\n' "$(bmc_redfish_body "$response")" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+target = ((d.get("Actions") or {}).get("#ExternalHostPrivilege.Set") or {}).get("target", "")
+values = {k: sys.argv[1] for k, v in (d.get("ExternalHostPrivilege") or {}).items() if isinstance(v, str)}
+print(target)
+print(json.dumps(values))
+' "$value" 2>/dev/null)" || return 1
+      target="$(head -n 1 <<<"$out")"
+      json="$(tail -n +2 <<<"$out")"
+      if [[ -z "$target" || "$json" == "{}" ]]; then
+        log "WARNING: DPU BMC ${bmc_ip}: no ExternalHostPrivilege.Set action with controls was found"
+        return 1
+      fi
+      dpu_bmc_redfish_write POST "https://${bmc_ip}${target}" "$json"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Before a Zero Trust install, sets the granular DPU BMC host privilege
+# controls back to Default. DPF restricts the host with mlxprivhost during
+# Zero Trust provisioning, and a DPU BMC with one of the eight granular
+# controls Enabled rejects that restriction, so the DPU would stall in the
+# DPU Config phase. Controls stay Enabled only when no install ran after
+# restore_host_trusted_dpus set them, so this normally changes nothing.
+# Only chassis hosting a DPU whose controls are Enabled in force are
+# power-cycled, so a running Zero Trust host is never touched. Runs at the
+# end of the dpf phase, once DPUDevices exist (scanning mode discovers the
+# BMC addresses there).
+reset_zero_trust_privilege_controls() {
+  local bmc_ips bmc_ip schema in_force pending index start not_applied
+  local -a reset_ips=() verify_ips=() failed=()
+  local -A cycle_set=() schema_for=()
+  local cycle_all=false
+
+  bmc_ips="$(list_zero_trust_dpu_bmc_ips)"
+  if [[ -z "${bmc_ips//$'\n'/}" ]]; then
+    log "No DPU BMC addresses are known yet; skipping the host privilege control check"
+    return 0
+  fi
+
+  while IFS= read -r bmc_ip; do
+    [[ -n "$bmc_ip" ]] || continue
+    if ! schema="$(dpu_bmc_privilege_schema "$bmc_ip")"; then
+      die "DPU BMC ${bmc_ip}: host privilege controls are not readable; no DPU BMC was changed"
+    fi
+    if [[ -z "$schema" ]]; then
+      log "DPU BMC ${bmc_ip}: firmware exposes no host privilege controls; nothing to reset"
+      continue
+    fi
+    schema_for["$bmc_ip"]="$schema"
+    in_force="$(dpu_bmc_host_privilege_controls "$bmc_ip" "$schema" force enabled || true)"
+    pending="$(dpu_bmc_host_privilege_controls "$bmc_ip" "$schema" settings enabled || true)"
+    if [[ -z "$in_force" || -z "$pending" ]]; then
+      die "DPU BMC ${bmc_ip}: host privilege controls are not readable; no DPU BMC was changed"
+    fi
+    if [[ "$in_force" == "none" && "$pending" == "none" ]]; then
+      log "DPU BMC ${bmc_ip}: no granular host privilege control is Enabled"
+      continue
+    fi
+    log "DPU BMC ${bmc_ip}: host privilege controls Enabled in force: ${in_force}, pending: ${pending}"
+    reset_ips+=("$bmc_ip")
+    if [[ "$in_force" != "none" ]]; then
+      verify_ips+=("$bmc_ip")
+      index="$(chassis_index_for_dpu_bmc_ip "$bmc_ip")"
+      if [[ -n "$index" ]]; then
+        cycle_set["$index"]=1
+      else
+        cycle_all=true
+      fi
+    fi
+  done <<<"$bmc_ips"
+
+  if ((${#reset_ips[@]} == 0)); then
+    log "No DPU BMC has a granular host privilege control Enabled"
+    return 0
+  fi
+
+  for bmc_ip in "${reset_ips[@]}"; do
+    if ! dpu_bmc_request_privilege_controls "$bmc_ip" "${schema_for[$bmc_ip]}" Default; then
+      failed+=("$bmc_ip")
+      continue
+    fi
+    pending="$(dpu_bmc_host_privilege_controls "$bmc_ip" "${schema_for[$bmc_ip]}" settings not_default || true)"
+    if [[ "$pending" != "none" ]]; then
+      if [[ "${schema_for[$bmc_ip]}" == "config" ]]; then
+        log "WARNING: DPU BMC ${bmc_ip}: host privilege Settings has '${pending:-no answer}' not Default after the PATCH"
+        failed+=("$bmc_ip")
+        continue
+      fi
+      # Newer firmware has no separate pending document; the values can
+      # apply at the next power cycle. The in-force check after the cycle
+      # below is the gate.
+      log "DPU BMC ${bmc_ip}: privilege values do not read Default yet; they may apply at the next power cycle"
+    fi
+    log "DPU BMC ${bmc_ip}: granular host privilege controls Default requested"
+  done
+  if ((${#failed[@]} > 0)); then
+    die "Could not set the host privilege controls to Default on DPU BMC ${failed[*]}. Set every control to Default on each (see the 'Host privilege controls before a Zero Trust install' section in README.md), then power-cycle its chassis and re-run 'make reset-dpu-privilege-controls'."
+  fi
+
+  if ((${#verify_ips[@]} == 0)); then
+    log "No host privilege control is Enabled in force; no power cycle is needed"
+    return 0
+  fi
+
+  if [[ "$cycle_all" == true ]]; then
+    power_cycle_zero_trust_chassis $(seq 1 "$WORKER_COUNT")
+  else
+    power_cycle_zero_trust_chassis $(printf '%s\n' "${!cycle_set[@]}")
+  fi
+  printf '%s\n' "${verify_ips[@]}" | wait_dpu_bmcs_reachable "the chassis power cycle"
+
+  # Redfish can answer before the NIC record is current, so retry for 2 minutes.
+  start=$SECONDS
+  while true; do
+    not_applied=""
+    for bmc_ip in "${verify_ips[@]}"; do
+      in_force="$(dpu_bmc_host_privilege_controls "$bmc_ip" "${schema_for[$bmc_ip]}" force not_default || true)"
+      [[ "$in_force" == "none" ]] || not_applied+=" ${bmc_ip} (${in_force:-no answer})"
+    done
+    [[ -z "$not_applied" ]] && break
+    if ((SECONDS - start >= 120)); then
+      die "Host privilege controls are not Default in force after the power cycle on${not_applied}. The Zero Trust install would stay in DPU Config; re-run 'make reset-dpu-privilege-controls'."
+    fi
+    sleep 20
+  done
+  log "Granular host privilege controls are Default in force on every power-cycled DPU BMC"
+}
+
+# Turns host RShim and host privilege back on through every known DPU BMC,
+# undoing the hardware changes a Zero Trust install made. Zero Trust disables
+# host RShim through the DPU BMC and restricts the host with mlxprivhost; a
+# host-trusted install needs the DPU OS installed from the host over RShim
+# with the host unrestricted, so both must be turned back on before
+# re-running a host-trusted install. Both changes apply at the next chassis
+# power cycle; until then HostRshim keeps its old value, and
+# HostPrivilegeConfig can read Privileged while the host is still
+# restricted. So unless every BMC already has both in force, the writes are
+# sent every time. The DPU BMCs are down while their chassis is off, so each
+# chassis is powered on first and, after the writes, off again; the workers
+# phase (BareMetalHost) powers it back on.
+restore_host_trusted_dpus() {
+  local bmc_ips bmc_ip schema state mode not_enabled trusted=true
+  local -a failed=()
+
+  bmc_ips="$(list_zero_trust_dpu_bmc_ips)"
+  if [[ -z "${bmc_ips//$'\n'/}" ]]; then
+    log "No DPU BMC addresses are known (set DPU<n>_BMC_IP, or run against a cluster with DPUDevices); skipping the host RShim restore"
+    return 0
+  fi
+  while IFS= read -r bmc_ip; do
+    [[ -n "$bmc_ip" ]] || continue
+    valid_ipv4 "$bmc_ip" || die "DPU BMC address '${bmc_ip}' is not a valid IPv4 address"
+  done <<<"$bmc_ips"
+
+  power_on_zero_trust_hosts
+  printf '%s\n' "$bmc_ips" | wait_dpu_bmcs_reachable "powering on the chassis"
+
+  local -A schema_for=()
+  while IFS= read -r bmc_ip; do
+    [[ -n "$bmc_ip" ]] || continue
+    if ! schema="$(dpu_bmc_privilege_schema "$bmc_ip")"; then
+      die "DPU BMC ${bmc_ip}: host privilege controls are not readable; no DPU BMC was changed"
+    fi
+    [[ -n "$schema" ]] || die "DPU BMC ${bmc_ip}: firmware exposes no host privilege controls; turn host RShim back on manually with POST '{\"HostRshim\":\"Enabled\"}' to https://${bmc_ip}/${ZT_HOST_RSHIM_SET_PATH}"
+    schema_for["$bmc_ip"]="$schema"
+    state="$(dpu_bmc_redfish_value "$bmc_ip" "$ZT_HOST_RSHIM_PATH" HostRshim || true)"
+    if [[ "$state" != "Enabled" && "$state" != "Disabled" ]]; then
+      die "DPU BMC ${bmc_ip}: HostRshim reads '${state:-no answer}'; no DPU BMC was changed"
+    fi
+    if [[ "$schema" == "config" ]]; then
+      mode="$(dpu_bmc_redfish_value "$bmc_ip" "$ZT_PRIVILEGE_CONFIG_PATH" PrivilegeMode || true)"
+      if [[ -z "$mode" ]]; then
+        die "DPU BMC ${bmc_ip}: host privilege mode is not readable; no DPU BMC was changed"
+      fi
+      log "DPU BMC ${bmc_ip}: HostRshim ${state}, host privilege ${mode}"
+      [[ "$state" == "Enabled" && "$mode" == "Privileged" ]] || trusted=false
+    else
+      not_enabled="$(dpu_bmc_host_privilege_controls "$bmc_ip" "$schema" force not_enabled || true)"
+      if [[ -z "$not_enabled" ]]; then
+        die "DPU BMC ${bmc_ip}: host privilege controls are not readable; no DPU BMC was changed"
+      fi
+      log "DPU BMC ${bmc_ip}: HostRshim ${state}, host privilege controls not Enabled: ${not_enabled}"
+      [[ "$state" == "Enabled" && "$not_enabled" == "none" ]] || trusted=false
+    fi
+  done <<<"$bmc_ips"
+  if [[ "$trusted" == true ]]; then
+    log "Every DPU BMC already has host RShim Enabled and host privilege fully granted in force; nothing to restore"
+    return 0
+  fi
+
+  while IFS= read -r bmc_ip; do
+    [[ -n "$bmc_ip" ]] || continue
+    if ! dpu_bmc_redfish_write POST "https://${bmc_ip}/${ZT_HOST_RSHIM_SET_PATH}" '{"HostRshim":"Enabled"}'; then
+      failed+=("$bmc_ip")
+      continue
+    fi
+    if ! dpu_bmc_request_privilege_controls "$bmc_ip" "${schema_for[$bmc_ip]}" Enabled; then
+      failed+=("$bmc_ip")
+      continue
+    fi
+    if [[ "${schema_for[$bmc_ip]}" == "config" ]]; then
+      mode="$(dpu_bmc_redfish_value "$bmc_ip" "${ZT_PRIVILEGE_CONFIG_PATH}/Settings" PrivilegeMode || true)"
+      if [[ "$mode" != "Privileged" ]]; then
+        log "WARNING: DPU BMC ${bmc_ip}: host privilege Settings reads '${mode:-no answer}' after the PATCH"
+        failed+=("$bmc_ip")
+        continue
+      fi
+    fi
+    log "DPU BMC ${bmc_ip}: host RShim Enabled and host privilege requested"
+  done <<<"$bmc_ips"
+  if ((${#failed[@]} > 0)); then
+    die "Could not request host RShim and host privilege on DPU BMC ${failed[*]}. Make both changes on each listed DPU BMC while its chassis is on (POST '{\"HostRshim\":\"Enabled\"}' to https://<dpu-bmc>/${ZT_HOST_RSHIM_SET_PATH} and grant every host privilege control; see the 'Returning to host-trusted after Zero Trust' section in README.md), then power off every chassis and re-run."
+  fi
+
+  power_off_zero_trust_hosts
+  log "Host RShim and host privilege restore requested. Every chassis was powered off so the"
+  log "next power-on applies both; the workers phase (BareMetalHost) powers them back on."
 }
 
 # Names of DPUNodes currently annotated
@@ -1096,9 +1817,10 @@ for item in data.get("items", []):
 }
 
 # Automates the manual step from the README: power-cycle the chassis, then
-# clear the dpunode-external-reboot-required annotation. Every DPUNode shares
-# the same chassis fleet (WORKER_COUNT/BMC_*), so one pending DPUNode powers
-# every chassis rather than trying to map a DPU to the one host it sits in.
+# clear the dpunode-external-reboot-required annotation. DPUNodes are named
+# dpu-node-<serial>; when a DPU<n>_HOST mapping covers a pending DPUNode,
+# only that chassis is power-cycled. Without a mapping every configured
+# chassis is power-cycled, since the DPU-to-chassis association is unknown.
 #
 # Without --force, this only acts when ZT_AUTO_POWER_CYCLE=true; otherwise it
 # falls back to printing the manual instructions, unchanged from before this
@@ -1115,7 +1837,7 @@ wait_zero_trust_external_reboots() {
   command -v oc >/dev/null 2>&1 || die "oc is required to automate the Zero Trust external reboot step"
   log "Watching for DPUs that need an external power cycle (up to ${WAIT_EXTERNAL_REBOOT}s)"
 
-  local start=$SECONDS pending dpu_node handled_any=false
+  local start=$SECONDS pending dpu_node chassis_indexes handled_any=false
   while true; do
     pending="$(list_zero_trust_external_reboot_pending)"
 
@@ -1133,7 +1855,14 @@ wait_zero_trust_external_reboots() {
     fi
 
     log "DPUNode(s) requesting an external reboot: $(tr '\n' ' ' <<<"$pending")"
-    power_cycle_zero_trust_hosts
+    chassis_indexes="$(chassis_indexes_for_dpu_nodes <<<"$pending" || true)"
+    if [[ -n "$chassis_indexes" ]]; then
+      power_cycle_zero_trust_chassis $chassis_indexes
+    else
+      log "No DPU<n>_HOST mapping covers those DPUNodes; power-cycling every configured chassis"
+      power_cycle_zero_trust_chassis $(seq 1 "$WORKER_COUNT")
+    fi
+    wait_zero_trust_dpu_bmcs_reachable "the chassis power cycle"
 
     while IFS= read -r dpu_node; do
       [[ -n "$dpu_node" ]] || continue
@@ -1282,21 +2011,25 @@ check_zero_trust_bmc_reachability() {
   [[ "$ZT_DPU_DISCOVERY_MODE" == "static" ]] || return 0
   command -v curl >/dev/null 2>&1 || return 0
 
-  local serial_var serial bmc_ip_var bmc_ip
+  local serial_var serial bmc_ip_var bmc_ip cfg code
+  dpu_bmc_curl_config
+  cfg="$DPU_BMC_CURL_CONFIG"
   while IFS= read -r serial_var; do
     serial="${!serial_var}"
     [[ -n "$serial" ]] || continue
     bmc_ip_var="${serial_var%_SERIAL}_BMC_IP"
     bmc_ip="${!bmc_ip_var:-}"
     [[ -n "$bmc_ip" ]] || continue
-    if curl -k -u "root:${ZT_DPU_BMC_ROOT_PASSWORD}" -s -o /dev/null -f \
-      --connect-timeout 5 --max-time 10 \
-      "https://${bmc_ip}/redfish/v1/Systems/Bluefield"; then
+    code="$(dpu_bmc_probe "$cfg" "$bmc_ip")"
+    if [[ "$code" =~ ^2 ]]; then
       log "DPU ${serial} Redfish endpoint ${bmc_ip} is reachable"
+    elif [[ -n "$code" ]]; then
+      log "WARNING: DPU ${serial} Redfish endpoint ${bmc_ip} answered HTTP ${code}. 'make dpf' powers on the server chassis before provisioning. A 401 usually means the shared root password (ZT_DPU_BMC_ROOT_PASSWORD) is wrong; other codes usually mean Redfish is busy."
     else
       log "WARNING: DPU ${serial} Redfish endpoint ${bmc_ip} did not answer. 'make dpf' powers on the server chassis before provisioning. Confirm rshim is enabled and the shared root password is correct."
     fi
   done < <(list_dpu_serial_variables)
+  rm -f "$cfg"
 }
 
 print_zero_trust_next_steps() {
@@ -1316,7 +2049,9 @@ print_zero_trust_next_steps() {
   printf '%s\n' "  oc get dpu -A -w"
   printf '\n'
   printf '%s\n' "For each DPU that reaches the Rebooting phase:"
-  printf '%s\n' "  1. Manually power-cycle the corresponding bare-metal host."
+  printf '%s\n' "  1. Power-cycle the bare-metal host it sits in (or run 'make external-reboot',"
+  printf '%s\n' "     which power-cycles just the chassis each DPU<n>_HOST maps to, or every"
+  printf '%s\n' "     chassis when no DPU<n>_HOST is set)."
   printf '%s\n' "  2. After the DPU is back up, clear the external-reboot annotation:"
   if ((${#dpu_nodes[@]} > 0)); then
     for dpu_node in "${dpu_nodes[@]}"; do
