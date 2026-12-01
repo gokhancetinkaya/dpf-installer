@@ -29,7 +29,7 @@ You also need:
 - An SSH public key for the hosted cluster
 - BMC address, credentials, boot MAC, and root device for each DPU worker you want this installer to provision
 
-The versions in `.env.example` target OpenShift 4.22 and DPF v26.4.1, including the `dpu-worker-config` and `dpf-hcp-provisioner` charts from `registry.redhat.io`.
+The versions in `.env.example` target OpenShift 4.22 and the custom DPF 26.11 development stack (`v26.11.0-main.d83dfab.jsonfix.2` from `oci://quay.io/itsoiref`, see [rh-ecosystem-edge/openshift-dpf#509](https://github.com/rh-ecosystem-edge/openshift-dpf/pull/509); not an official NVIDIA release), including the `dpu-worker-config` and `dpf-hcp-provisioner` charts from `registry.redhat.io`.
 
 ## Configure
 
@@ -106,7 +106,7 @@ Each phase can be run on its own, and each one is safe to re-run:
 | `make preflight` | Checks tools, kubeconfig, NFD, and Hypershift; in `zero-trust` mode also validates the Zero Trust configuration |
 | `make platform` | Installs dpu-worker-config, cert-manager, MetalLB, OpenShift GitOps, and the maintenance operator |
 | `make cluster-prep` | Configures NFD and MetalLB, creates the Argo CD instance, and enables global IP forwarding |
-| `make dpf` | Installs the DPF operator and applies `DPFOperatorConfig`; in `zero-trust` mode also powers on each server chassis through its BMC, publishes the BFB registry on `ZT_BFB_REGISTRY_PORT`, enables kube-apiserver bootstrap-token auth, applies the DPU inventory (`DPUDiscovery` or `DPUDevice`/`DPUNode`), and resets granular DPU BMC host privilege controls to `Default` |
+| `make dpf` | Installs the DPF operator and applies `DPFOperatorConfig`; enables kube-apiserver bootstrap-token auth for the DPU agents (both modes); in `zero-trust` mode also powers on each server chassis through its BMC, applies the DPU inventory (`DPUDiscovery` or `DPUDevice`/`DPUNode`), and resets granular DPU BMC host privilege controls to `Default` |
 | `make dpu-services` | Applies the BFB, flavor, `DPUDeployment`, and HBN, OVN-Kubernetes, and DOCA Telemetry configuration (`host-trusted`), or the BFB, Zero Trust flavor, `DPUDeployment`, and HBN-only dual-VRF chain (`zero-trust`) |
 | `make hosted` | Installs the HCP provisioner, creates secrets and the `DPUCluster`, and waits until the provisioner is Ready |
 | `make injector` | Installs the OVN-Kubernetes VF resource injector (`host-trusted` only; refuses in `zero-trust`) |
@@ -193,10 +193,13 @@ Complete these manual steps on every DPU BMC before setting
    ```
 
 5. Confirm the DPU BMC network can reach the address `HOST_CLUSTER_API`
-   resolves to on `ZT_BFB_REGISTRY_PORT` (default `30806`). `make dpf` creates
-   a Service that listens on that fixed NodePort and points Redfish at
-   `http://<that address>:<ZT_BFB_REGISTRY_PORT>`. The port must be in the
-   cluster NodePort range, `30000-32767`.
+   resolves to. The DPF operator publishes the BFB registry on its own
+   NodePort Service and points Redfish at
+   `https://<that address>:<allocated NodePort>` itself, so no installer-side
+   registry configuration is needed. Set
+   `provisioningController.registry.loadBalancerAddress` in the Zero Trust
+   `DPFOperatorConfig` only when a real external load balancer is provisioned
+   in front of that NodePort.
 6. Keep `WORKER_COUNT` and the server BMC address, user, and password set.
    `make dpf` uses that BMC to power on the chassis the DPU is plugged into.
    It does not create a `BareMetalHost`. `BOOT_MAC` and `ROOT_DEVICE` are
@@ -210,12 +213,12 @@ DPF_DEPLOYMENT_MODE=zero-trust
 NODES_MTU=9000   # required in Zero Trust mode
 # WORKER_COUNT and BMC_IP/BMC_USER/BMC_PASSWORD stay set. They power the
 # server chassis. Zero Trust does not create a BareMetalHost.
-# Required until a fixed chart ships (see .env.example): uncomment
-# DPF_HCP_PROVISIONER_IMAGE_REPO and DPF_HCP_PROVISIONER_IMAGE_TAG so the
-# HCP provisioner runs a main build. The chart's v4.22 image generates a
-# bfcfg whose DPU OS install script waits for a host agent, which does not
-# exist in Zero Trust; DPUs then stall in OS Installing with "DPU agent not
-# started" (DPU OSInstalled condition, reason DPUAgentNotStarted).
+# The default DPF_HCP_PROVISIONER_IMAGE_* pair in .env.example selects a
+# manually built provisioner image (see .env.example): the chart's v4.22
+# image generates a bfcfg whose DPU OS install script waits for a host
+# agent, which does not exist in Zero Trust; DPUs then stall in OS
+# Installing with "DPU agent not started" (DPU OSInstalled condition,
+# reason DPUAgentNotStarted).
 
 make check
 make install

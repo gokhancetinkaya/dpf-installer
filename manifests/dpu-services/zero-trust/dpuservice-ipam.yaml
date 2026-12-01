@@ -5,7 +5,7 @@ metadata:
   name: zt-pool1
   namespace: dpf-operator-system
 spec:
-  ipv4Network:
+  network:
     network: "${ZT_HBN_POOL1_CIDR}"
     gatewayIndex: 2
     prefixSize: 29
@@ -16,7 +16,7 @@ metadata:
   name: zt-pool2
   namespace: dpf-operator-system
 spec:
-  ipv4Network:
+  network:
     network: "${ZT_HBN_POOL2_CIDR}"
     gatewayIndex: 2
     prefixSize: 29
@@ -27,6 +27,6 @@ metadata:
   name: zt-loopback
   namespace: dpf-operator-system
 spec:
-  ipv4Network:
+  network:
     network: "${ZT_HBN_LOOPBACK_CIDR}"
     prefixSize: 32

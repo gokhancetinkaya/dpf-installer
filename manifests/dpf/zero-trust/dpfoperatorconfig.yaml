@@ -4,6 +4,7 @@ metadata:
   name: dpfoperatorconfig
   namespace: dpf-operator-system
 spec:
+  deploymentMode: zero-trust
   imagePullSecrets:
     - dpf-pull-secret
   # Zero Trust never trusts the host OS: the host agent, host-based CNI
@@ -16,7 +17,9 @@ spec:
   multus:
     disable: true
   cniInstaller:
-    disable: true
+    # Installs ovs/rdma/dhcp into overrides.dpuCNIBinPath; without it Multus
+    # fails HBN/SFC pods with "failed to find plugin ovs".
+    disable: false
   networking:
     # NVIDIA's Zero Trust documentation caps controlPlaneMTU at 1500,
     # independent of the high-speed data-plane MTU below. Do not set this to
@@ -43,9 +46,10 @@ spec:
         # ourselves); false for scanning, so the DPUDiscovery controller runs.
         skipDPUNodeDiscovery: ${SKIP_DPU_NODE_DISCOVERY}
     # registry.loadBalancerAddress is not rendered here. DPF publishes the
-    # BFB registry as a NodePort, and that port is assigned when the Service
-    # is created. configure_zero_trust_bfb_registry() in scripts/lib.sh sets
-    # http://<HOST_CLUSTER_API address>:<nodePort> after the Service exists.
+    # BFB registry on its own NodePort Service and derives the
+    # Redfish-visible address itself from the API VIP plus the allocated
+    # NodePort. Set loadBalancerAddress only when a real external load
+    # balancer is provisioned in front of that NodePort.
   staticClusterManager:
     disable: false
   flannel:

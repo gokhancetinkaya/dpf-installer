@@ -53,7 +53,6 @@ ENV_VARS=(
   ZT_DPU_BMC_IP_RANGE_START
   ZT_DPU_BMC_IP_RANGE_END
   ZT_DPU_BMC_ROOT_PASSWORD
-  ZT_BFB_REGISTRY_PORT
   ZT_HBN_POOL1_CIDR
   ZT_HBN_POOL2_CIDR
   ZT_HBN_LOOPBACK_CIDR
@@ -594,7 +593,7 @@ compute_sriov_vf_ranges() {
 
 is_template() {
   case "$(basename "$1")" in
-    gitops-operator.yaml | nfd-instance.yaml | dpfoperatorconfig.yaml | dpuflavor-9000.yaml | dpuflavor-1500.yaml | bfb.yaml | ovn-k.yaml | dpuservice-nad.yaml | dpuservice-ipam.yaml | dpucluster.yaml | dpfhcpprovisioner.yaml | bmc-secret.yaml | baremetalhost.yaml | bmc-shared-password.yaml | bfb-registry-nodeport.yaml | dpudiscovery.yaml | dpudevice.yaml | dpunode.yaml | dpuflavor.yaml | dpuservicetemplate.yaml | hbn-configuration.yaml | nodesriovdevicepluginconfig.yaml | 03-iommu.yaml | 03-rhcos-layer.yaml | 04-kata-coldplug.yaml | 05-runtimeclass.yaml | 06-test-deployment.yaml)
+    gitops-operator.yaml | nfd-instance.yaml | dpfoperatorconfig.yaml | dpuflavor-9000.yaml | dpuflavor-1500.yaml | bfb.yaml | ovn-k.yaml | dpuservice-nad.yaml | dpuservice-ipam.yaml | dpucluster.yaml | dpfhcpprovisioner.yaml | bmc-secret.yaml | baremetalhost.yaml | bmc-shared-password.yaml | dpudiscovery.yaml | dpudevice.yaml | dpunode.yaml | dpuflavor.yaml | dpuservicetemplate.yaml | hbn-configuration.yaml | nodesriovdevicepluginconfig.yaml | 03-iommu.yaml | 03-rhcos-layer.yaml | 04-kata-coldplug.yaml | 05-runtimeclass.yaml | 06-test-deployment.yaml)
       return 0
       ;;
     *)
@@ -916,7 +915,7 @@ valid_ipv4() {
 # preflight (fail fast) and again from dpf.sh (phases are independently
 # re-runnable, so each phase validates what it needs).
 require_zero_trust() {
-  require_vars ZT_DPU_BMC_ROOT_PASSWORD ZT_DPU_DISCOVERY_MODE ZT_CONTROL_PLANE_MTU ZT_BFB_REGISTRY_PORT \
+  require_vars ZT_DPU_BMC_ROOT_PASSWORD ZT_DPU_DISCOVERY_MODE ZT_CONTROL_PLANE_MTU \
     HBN_HELM_REPO_URL HBN_HELM_CHART_VERSION HBN_IMAGE_REPO HBN_IMAGE_TAG \
     ZT_HBN_POOL1_CIDR ZT_HBN_POOL2_CIDR ZT_HBN_LOOPBACK_CIDR
   : "${ZT_AUTO_POWER_CYCLE:=false}"
@@ -932,11 +931,6 @@ require_zero_trust() {
   # from the 9000 high-speed/data-plane MTU set from NODES_MTU above.
   [[ "$ZT_CONTROL_PLANE_MTU" =~ ^[0-9]+$ ]] || die "ZT_CONTROL_PLANE_MTU must be a number (got '${ZT_CONTROL_PLANE_MTU}')"
   ((ZT_CONTROL_PLANE_MTU > 0 && ZT_CONTROL_PLANE_MTU <= 1500)) || die "ZT_CONTROL_PLANE_MTU must be between 1 and 1500 (got '${ZT_CONTROL_PLANE_MTU}')"
-  # This is the NodePort on a Service this installer owns. It must stay in the
-  # cluster NodePort range. The operator's own bfb-registry Service gets a new
-  # port whenever it is recreated, so Redfish cannot use that port.
-  [[ "$ZT_BFB_REGISTRY_PORT" =~ ^[0-9]+$ ]] || die "ZT_BFB_REGISTRY_PORT must be a number (got '${ZT_BFB_REGISTRY_PORT}')"
-  ((ZT_BFB_REGISTRY_PORT >= 30000 && ZT_BFB_REGISTRY_PORT <= 32767)) || die "ZT_BFB_REGISTRY_PORT must be in the NodePort range 30000-32767 (got '${ZT_BFB_REGISTRY_PORT}')"
 
   case "$ZT_DPU_DISCOVERY_MODE" in
     scanning | static) ;;
@@ -1888,25 +1882,12 @@ wait_for_named() {
   done
 }
 
-# Publishes the BFB on ZT_BFB_REGISTRY_PORT and tells Redfish to use it.
-# The Service is ours, with a fixed NodePort, and selects the operator's
-# bfb-registry pods. The operator's own Service is left alone: recreating it
-# assigns a new NodePort and would strand an in-progress download.
-configure_zero_trust_bfb_registry() {
-  local api_ip bfb_registry_address got endpoint
-  wait_for_named service bfb-registry "$WAIT_MEDIUM"
-  apply_manifest "$(manifest dpf/zero-trust/bfb-registry-nodeport.yaml)"
-  endpoint="$(oc get endpoints bfb-registry-bmc -n dpf-operator-system -o jsonpath='{.subsets[0].addresses[0].ip}' 2>/dev/null || true)"
-  [[ -n "$endpoint" ]] || die "Service bfb-registry-bmc has no endpoints. The bfb-registry pod is not ready."
-  api_ip="$(getent ahostsv4 "$HOST_CLUSTER_API" 2>/dev/null | awk 'NR == 1 { print $1 }')"
-  [[ "$api_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "Could not resolve ${HOST_CLUSTER_API} to an IPv4 address for the BFB registry"
-  bfb_registry_address="${api_ip}:${ZT_BFB_REGISTRY_PORT}"
-  log "Pointing Redfish at the BFB registry ${bfb_registry_address}"
-  oc patch dpfoperatorconfig dpfoperatorconfig -n dpf-operator-system --type=merge \
-    -p "{\"spec\":{\"provisioningController\":{\"installInterface\":{\"installViaRedfish\":{\"bfbRegistryAddress\":\"${bfb_registry_address}\",\"bfbRegistry\":{\"port\":${ZT_BFB_REGISTRY_PORT}}}}}}}"
-  got="$(oc get dpfoperatorconfig dpfoperatorconfig -n dpf-operator-system -o jsonpath='{.spec.provisioningController.installInterface.installViaRedfish.bfbRegistryAddress}')"
-  [[ "$got" == "$bfb_registry_address" ]] || die "BFB registry address is '${got}', expected '${bfb_registry_address}'"
-}
+# The BFB registry needs no installer-side plumbing anymore: the DPF
+# operator publishes it through its own NodePort Service and derives the
+# Redfish-visible address itself from the API VIP
+# (spec.overrides.kubernetesAPIServerVIP) plus the allocated NodePort.
+# spec.provisioningController.registry.loadBalancerAddress is only for a
+# real external load balancer and stays unset here.
 
 # Applies the DPU inventory (DPUDiscovery for scanning, or DPUDevice+DPUNode
 # per serial for static), then waits for DPF to register each configured DPU
@@ -1950,26 +1931,46 @@ kube_apiserver_clusteroperator_healthy() {
   [[ "$avail" == "True" && "$prog" == "False" && "$degr" == "False" ]]
 }
 
-# Zero Trust DPUs bootstrap-join the hosted cluster with a kube-apiserver
-# bootstrap token rather than a host-signed CSR. This patch is cluster-wide
-# and triggers a kube-apiserver rollout; it is applied once and left in place.
-apply_zero_trust_bootstrap_auth() {
-  local patch_file enabled
-  patch_file="$(manifest dpf/zero-trust/kube-apiserver-bootstrap-auth.patch.yaml)"
+kube_apiserver_clusteroperator_progressing() {
+  local prog
+  prog=$(oc get clusteroperator kube-apiserver -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}' 2>/dev/null || true)
+  [[ "$prog" == "True" ]]
+}
+
+# DPU agents bootstrap-join the hosted cluster with a kube-apiserver
+# bootstrap token rather than a host-signed CSR (there is no trusted host to
+# sign one). This is needed in both deployment modes. The patch is
+# cluster-wide, triggers a kube-apiserver rollout, and is applied once and
+# left in place.
+apply_dpu_agent_bootstrap_auth() {
+  local patch_file enabled start
+  patch_file="$(manifest dpf/kube-apiserver-bootstrap-auth.patch.yaml)"
   enabled=$(oc get kubeapiserver cluster \
     -o 'jsonpath={.spec.unsupportedConfigOverrides.apiServerArguments.enable-bootstrap-token-auth[0]}' \
     2>/dev/null || true)
 
   if [[ "$enabled" == "true" ]]; then
     log "kube-apiserver bootstrap-token authentication is already enabled"
-    return 0
+  else
+    log "Enabling kube-apiserver bootstrap-token authentication for DPU agents"
+    oc patch kubeapiserver cluster --type=merge --patch-file "$patch_file"
+
+    # A fast rollout can transition back to Progressing=False between polls.
+    # The authoritative check below still requires the operator to be
+    # Available and neither Progressing nor Degraded.
+    log "Watching up to ${WAIT_SHORT}s for the kube-apiserver rollout to start"
+    start=$SECONDS
+    while ! kube_apiserver_clusteroperator_progressing; do
+      if ((SECONDS - start >= WAIT_SHORT)); then
+        log "WARNING: the kube-apiserver Progressing transition was not observed; checking final health"
+        break
+      fi
+      sleep 5
+    done
   fi
 
-  log "Enabling kube-apiserver bootstrap-token authentication for Zero Trust DPU agents"
-  oc patch kubeapiserver cluster --type=merge --patch-file "$patch_file"
-
-  log "Waiting up to ${WAIT_HOSTED}s for the kube-apiserver ClusterOperator rollout"
-  local start=$SECONDS
+  log "Waiting up to ${WAIT_HOSTED}s for the kube-apiserver ClusterOperator to become healthy"
+  start=$SECONDS
   while ! kube_apiserver_clusteroperator_healthy; do
     if ((SECONDS - start >= WAIT_HOSTED)); then
       oc get clusteroperator kube-apiserver || true

@@ -1,0 +1,9 @@
+# DPU agents join the hosted cluster with a kube-apiserver bootstrap token
+# instead of a host-signed CSR (there is no trusted host to sign one). This is
+# needed in both deployment modes. Applied once via
+# `oc patch kubeapiserver cluster --type=merge --patch-file`.
+spec:
+  unsupportedConfigOverrides:
+    apiServerArguments:
+      enable-bootstrap-token-auth:
+        - "true"

@@ -14,10 +14,26 @@ if is_zero_trust; then
   power_on_zero_trust_hosts
 fi
 
+# DPU agents use a bootstrap-token kubeconfig in both deployment modes.
+# Enable it before the DPF operator starts provisioning.
+apply_dpu_agent_bootstrap_auth
+
+# The DPF chart comes either from a classic Helm repository or an OCI
+# registry (for example the quay.io/itsoiref development stack).
+registry_config=()
+if [[ "$DPF_HELM_REPO" == oci://* ]]; then
+  dpf_chart="${DPF_HELM_REPO}/dpf-operator"
+  [[ -n "${OPENSHIFT_PULL_SECRET:-}" ]] \
+    && registry_config=(--registry-config "$OPENSHIFT_PULL_SECRET")
+else
+  helm repo add --force-update dpf-repository "$DPF_HELM_REPO"
+  helm repo update dpf-repository
+  dpf_chart="dpf-repository/dpf-operator"
+fi
+
 log "Installing dpf-operator ${DPF_VERSION}"
-helm repo add --force-update dpf-repository "$DPF_HELM_REPO"
-helm repo update dpf-repository
-helm_upgrade dpf-operator dpf-repository/dpf-operator \
+helm_upgrade dpf-operator "$dpf_chart" \
+  "${registry_config[@]}" \
   --namespace dpf-operator-system \
   --version "$DPF_VERSION" \
   --set kamajiEtcdDefrag.enabled=false \
@@ -41,8 +57,6 @@ if is_zero_trust; then
 
   apply_manifest "$(manifest dpf/zero-trust/bmc-shared-password.yaml)"
 
-  apply_zero_trust_bootstrap_auth
-
   export SKIP_DPU_NODE_DISCOVERY=false
   [[ "$ZT_DPU_DISCOVERY_MODE" == "static" ]] && SKIP_DPU_NODE_DISCOVERY=true
 fi
@@ -53,7 +67,6 @@ wait_rollout dpf-operator-system dpuservice-controller-manager "$WAIT_MEDIUM"
 oc get pods -n dpf-operator-system
 
 if is_zero_trust; then
-  configure_zero_trust_bfb_registry
   configure_zero_trust_dpu_inventory
   # After the inventory exists (scanning mode discovers the DPU BMC addresses
   # there), reset any granular DPU BMC host privilege control to Default so

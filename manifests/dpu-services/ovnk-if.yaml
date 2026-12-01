@@ -11,4 +11,9 @@ spec:
           labels:
             port: ovn
         spec:
-          interfaceType: ovn
+          # Patch port into br-ovn. The DPUFlavor creates that bridge before
+          # this ServiceInterface is applied, as the patch interfaceType
+          # requires.
+          interfaceType: patch
+          patch:
+            peerBridge: br-ovn

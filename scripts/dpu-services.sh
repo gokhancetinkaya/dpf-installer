@@ -42,8 +42,6 @@ if is_zero_trust; then
   apply_manifest "$(manifest dpu-services/zero-trust/dpuserviceinterface.yaml)"
   apply_manifest "$(manifest dpu-services/zero-trust/dpuservice-ipam.yaml)"
   apply_manifest "$(manifest dpu-services/zero-trust/dpuservice-nad.yaml)"
-  # Refresh the registry address after the BFB is Ready and before a DPU is created.
-  configure_zero_trust_bfb_registry
   apply_manifest "$(manifest dpu-services/zero-trust/dpudeployment.yaml)"
 
   log "Waiting for DPU service IPAM, interfaces, and service chains"

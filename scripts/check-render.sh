@@ -14,7 +14,7 @@ require_install_vars
 # Zero Trust manifests always render below (render_all walks the whole
 # manifest tree) and this script reads these values directly, regardless of
 # the current DPF_DEPLOYMENT_MODE.
-require_vars ZT_BFB_REGISTRY_PORT ZT_CONTROL_PLANE_MTU \
+require_vars ZT_CONTROL_PLANE_MTU \
   HBN_HELM_CHART_VERSION HBN_IMAGE_TAG \
   ZT_HBN_POOL1_CIDR ZT_HBN_POOL2_CIDR ZT_HBN_LOOPBACK_CIDR
 # Kata manifests always render below regardless of KATA_ENABLED.
@@ -53,6 +53,20 @@ grep -F -q "hostCIDR: ${DPU_HOST_CIDR}" "$ovn" || die "OVN host CIDR was not ren
 grep -F -q "mtu: ${OVN_MTU}" "$ovn" || die "OVN MTU was not rendered"
 grep -F -q "podNetwork: ${OVN_POD_NETWORK}" "$ovn" || die "OVN pod network was not rendered"
 
+dpfconfig="${GENERATED_DIR}/dpf/dpfoperatorconfig.yaml"
+grep -F -q 'deploymentMode: host-trusted' "$dpfconfig" || die "DPFOperatorConfig is missing deploymentMode: host-trusted"
+awk '/cniInstaller:/{f=1} f && /disable:/{print; exit}' "$dpfconfig" | grep -F -q 'disable: false' \
+  || die "DPFOperatorConfig cniInstaller is not enabled"
+
+ovn_iface="${GENERATED_DIR}/dpu-services/ovnk-if.yaml"
+grep -F -q 'interfaceType: patch' "$ovn_iface" || die "OVN DPUServiceInterface is not a patch interface"
+grep -F -q 'peerBridge: br-ovn' "$ovn_iface" || die "OVN DPUServiceInterface is missing peerBridge: br-ovn"
+
+ipam="${GENERATED_DIR}/dpu-services/dpuservice-ipam.yaml"
+if grep -F -q 'ipv4Network:' "$ipam"; then
+  die "DPUServiceIPAM still uses the deprecated ipv4Network key"
+fi
+
 provisioner="${GENERATED_DIR}/hosted/dpfhcpprovisioner.yaml"
 grep -F -q "name: ${HOSTED_CLUSTER_NAME}" "$provisioner" || die "Hosted cluster name was not rendered"
 grep -F -q "ocpReleaseImage: ${OCP_RELEASE_IMAGE}" "$provisioner" || die "OCP release image was not rendered"
@@ -77,12 +91,13 @@ grep -q '{{ ipaddresses.ip_lo.ip }}' "$hbn_out" || die "HBN Jinja template was s
 # Zero Trust manifests always render (render_all walks the whole tree), so
 # these checks run regardless of the current DPF_DEPLOYMENT_MODE.
 zt_dpfconfig="${GENERATED_DIR}/dpf/zero-trust/dpfoperatorconfig.yaml"
+grep -F -q 'deploymentMode: zero-trust' "$zt_dpfconfig" || die "Zero Trust DPFOperatorConfig is missing deploymentMode"
+awk '/cniInstaller:/{f=1} f && /disable:/{print; exit}' "$zt_dpfconfig" | grep -F -q 'disable: false' \
+  || die "Zero Trust DPFOperatorConfig cniInstaller is not enabled"
 grep -F -q 'installViaRedfish:' "$zt_dpfconfig" || die "Zero Trust DPFOperatorConfig is missing installViaRedfish"
 if grep -E -q 'bfbRegistryAddress:|bfbRegistry:' "$zt_dpfconfig"; then
   die "Zero Trust DPFOperatorConfig still sets the deprecated bfbRegistry address"
 fi
-zt_registry="${GENERATED_DIR}/dpf/zero-trust/bfb-registry-nodeport.yaml"
-grep -F -q "nodePort: ${ZT_BFB_REGISTRY_PORT}" "$zt_registry" || die "Zero Trust BFB registry NodePort was not rendered"
 grep -F -q "controlPlaneMTU: ${ZT_CONTROL_PLANE_MTU}" "$zt_dpfconfig" || die "Zero Trust DPFOperatorConfig controlPlaneMTU was not rendered"
 grep -F -q "highSpeedMTU: ${NODES_MTU}" "$zt_dpfconfig" || die "Zero Trust DPFOperatorConfig highSpeedMTU was not rendered"
 if [[ "$ZT_CONTROL_PLANE_MTU" -gt 1500 ]]; then
@@ -116,6 +131,9 @@ zt_ipam="${GENERATED_DIR}/dpu-services/zero-trust/dpuservice-ipam.yaml"
 grep -F -q "network: \"${ZT_HBN_POOL1_CIDR}\"" "$zt_ipam" || die "Zero Trust pool1 CIDR was not rendered"
 grep -F -q "network: \"${ZT_HBN_POOL2_CIDR}\"" "$zt_ipam" || die "Zero Trust pool2 CIDR was not rendered"
 grep -F -q "network: \"${ZT_HBN_LOOPBACK_CIDR}\"" "$zt_ipam" || die "Zero Trust loopback CIDR was not rendered"
+if grep -F -q 'ipv4Network:' "$zt_ipam"; then
+  die "Zero Trust DPUServiceIPAM still uses the deprecated ipv4Network key"
+fi
 
 zt_iface="${GENERATED_DIR}/dpu-services/zero-trust/dpuserviceinterface.yaml"
 grep -F -q 'uplink: "p0"' "$zt_iface" || die "Zero Trust DPUServiceInterface is missing p0"

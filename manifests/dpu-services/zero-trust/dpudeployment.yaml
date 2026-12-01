@@ -15,13 +15,6 @@ spec:
       noEffect: true
     dpuSets:
       - nameSuffix: "dpuset1"
-        # NOTE: the field observed in this exact shape in the upstream
-        # reference (rh-ecosystem-edge/openshift-dpf#431) is `nodeSelector`,
-        # not `dpuNodeSelector`. This repo's already-working host-trusted
-        # DPUDeployment (manifests/dpu-services/dpudeployment.yaml) uses
-        # `dpuNodeSelector` against the same DPF_VERSION, so that's what's
-        # used here. If the DPF v26.4.1 CRD rejects this field, try
-        # `nodeSelector` instead.
         dpuNodeSelector:
           matchLabels:
             feature.node.kubernetes.io/dpu-enabled: ""
