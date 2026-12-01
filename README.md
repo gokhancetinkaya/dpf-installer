@@ -29,7 +29,7 @@ You also need:
 - An SSH public key for the hosted cluster
 - BMC address, credentials, boot MAC, and root device for each DPU worker you want this installer to provision
 
-The versions in `.env.example` target OpenShift 4.22 and the custom DPF 26.11 development stack (`v26.11.0-main.d83dfab.jsonfix.2` from `oci://quay.io/itsoiref`, see [rh-ecosystem-edge/openshift-dpf#509](https://github.com/rh-ecosystem-edge/openshift-dpf/pull/509); not an official NVIDIA release), including the `dpu-worker-config` and `dpf-hcp-provisioner` charts from `registry.redhat.io`.
+The versions in `.env.example` target OpenShift 4.22 and DPF v30.0.0 GA from the NGC Helm repository (`helm.ngc.nvidia.com/nvidia/doca`), including the `dpu-worker-config` and `dpf-hcp-provisioner` charts from `registry.redhat.io`.
 
 ## Configure
 
@@ -213,12 +213,13 @@ DPF_DEPLOYMENT_MODE=zero-trust
 NODES_MTU=9000   # required in Zero Trust mode
 # WORKER_COUNT and BMC_IP/BMC_USER/BMC_PASSWORD stay set. They power the
 # server chassis. Zero Trust does not create a BareMetalHost.
-# The default DPF_HCP_PROVISIONER_IMAGE_* pair in .env.example selects a
-# manually built provisioner image (see .env.example): the chart's v4.22
-# image generates a bfcfg whose DPU OS install script waits for a host
-# agent, which does not exist in Zero Trust; DPUs then stall in OS
-# Installing with "DPU agent not started" (DPU OSInstalled condition,
-# reason DPUAgentNotStarted).
+# The default DPF_HCP_PROVISIONER_IMAGE_* pair in .env.example selects the
+# main build of the provisioner from the operator repository's tenant
+# namespace (the DPF team's recommendation): the chart's v4.22 image
+# generates a bfcfg whose DPU OS install script waits for a host agent,
+# which does not exist in Zero Trust; DPUs then stall in OS Installing
+# with "DPU agent not started" (DPU OSInstalled condition, reason
+# DPUAgentNotStarted).
 
 make check
 make install
