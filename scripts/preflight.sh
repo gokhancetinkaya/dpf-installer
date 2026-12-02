@@ -17,6 +17,10 @@ oc get ns openshift-machine-api >/dev/null \
   || die "Namespace openshift-machine-api not found. This install expects a bare-metal management cluster."
 check_hypershift
 require_version_skew
+# Resolve every pinned external artifact (charts, images, the BFB, operator
+# CSVs) before anything is installed: a typo'd or unpublished pin fails here,
+# in seconds, instead of mid-install.
+check_pinned_artifacts
 # Best-effort hardware check: on re-runs where the worker node already joined
 # and DPF discovery ran, fail here instead of mid-install. Fresh installs
 # have no DPUDevices at preflight; the workers phase enforces the same check

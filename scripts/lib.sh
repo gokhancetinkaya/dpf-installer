@@ -2033,6 +2033,137 @@ check_zero_trust_bmc_reachability() {
   rm -f "$cfg"
 }
 
+# ---------------------------------------------------------------------------
+# Pinned external artifacts
+#
+# Every artifact the install downloads whose version is pinned in .env is
+# resolved here during preflight, so a typo'd or not-yet-published pin fails
+# in seconds instead of mid-install. These are existence checks only: they
+# never inspect artifact contents. Content correctness is a pin-time concern;
+# record it by pinning the chart digests the install prints. Pin availability
+# depends on the deployment mode and on optional phases, so each check runs
+# only for a pin that is set and that this configuration will actually pull.
+#
+# KATA_RHCOS_LAYER_IMAGE is deliberately not checked: it is digest-pinned to
+# a private quay repository that cannot be verified anonymously.
+# ---------------------------------------------------------------------------
+
+ARTIFACT_FAILURES=()
+
+artifact_check_failed() {
+  ARTIFACT_FAILURES+=("$1")
+  log "FAIL: $1"
+}
+
+# check_oci_chart <label> <chart-url> <version>
+check_oci_chart() {
+  local label="$1" chart_url="$2" version="$3" out
+  local -a regcfg=()
+  [[ -n "${OPENSHIFT_PULL_SECRET:-}" ]] \
+    && regcfg=(--registry-config "$OPENSHIFT_PULL_SECRET")
+  if ! out="$(helm show chart "$chart_url" --version "$version" "${regcfg[@]}" 2>&1)"; then
+    artifact_check_failed "${label}: OCI chart ${chart_url} version ${version} does not resolve"
+  fi
+}
+
+# check_repo_chart <label> <repo-alias> <repo-url> <chart> <version>
+# Uses a stable helm repository alias (the dpf phase re-adds dpf-repository
+# with --force-update) so the local helm configuration stays consistent
+# between preflight and install.
+check_repo_chart() {
+  local label="$1" repo_alias="$2" repo_url="$3" chart="$4" version="$5" out
+  helm repo add --force-update "$repo_alias" "$repo_url" >/dev/null 2>&1
+  if ! out="$(helm show chart "${repo_alias}/${chart}" --version "$version" 2>&1)"; then
+    artifact_check_failed "${label}: chart ${chart} version ${version} not found in ${repo_url}"
+  fi
+}
+
+# check_image_tag <label> <image-reference>
+# oc image info answers "error: the image is a manifest list" with exit 1
+# even though the tag resolved, so that error counts as success. Every image
+# pinned in .env is anonymously readable; a private image fails with
+# "unauthorized", which is also worth knowing before the install starts.
+check_image_tag() {
+  local label="$1" ref="$2" err
+  if ! err="$(oc image info "$ref" 2>&1 >/dev/null)"; then
+    [[ "$err" == *"is a manifest list"* ]] && return 0
+    artifact_check_failed "${label}: image ${ref} does not resolve ($(head -n1 <<<"$err"))"
+  fi
+}
+
+# check_url <label> <url>
+# HEAD with redirect following; falls back to a 1-byte ranged GET for servers
+# that reject HEAD with 405. Best-effort without curl, like the BMC checks.
+check_url() {
+  local label="$1" url="$2" code
+  command -v curl >/dev/null 2>&1 \
+    || { log "WARNING: curl not found; skipping the ${label} URL check"; return 0; }
+  code="$(curl -sIL -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 30 "$url" || true)"
+  if [[ "$code" == "405" ]]; then
+    code="$(curl -sL -r 0-0 -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 60 "$url" || true)"
+  fi
+  [[ "$code" =~ ^2 ]] || artifact_check_failed "${label}: ${url} is not reachable (HTTP ${code})"
+}
+
+# check_olm_csv <label> <package> <channel> <csv>
+# The CSV pin is a startingCSV, which may be older than the channel's current
+# CSV, so every entry in the channel is searched. Best-effort: on a cluster
+# whose catalog is still syncing, warn instead of failing.
+check_olm_csv() {
+  local label="$1" package="$2" channel="$3" csv="$4" entries
+  if ! entries="$(oc get packagemanifest "$package" \
+      -o jsonpath="{.status.channels[?(@.name==\"${channel}\")].entries[*].name}" 2>/dev/null)"; then
+    log "WARNING: ${label}: PackageManifest ${package} is not readable yet (catalog still syncing?); skipping the ${csv} check"
+    return 0
+  fi
+  [[ " ${entries} " == *" ${csv} "* ]] \
+    || artifact_check_failed "${label}: CSV ${csv} not found in channel ${channel} of PackageManifest ${package}"
+}
+
+check_pinned_artifacts() {
+  ARTIFACT_FAILURES=()
+  log "Validating that every pinned external artifact resolves"
+
+  # Helm charts.
+  check_repo_chart "DPF operator" dpf-repository "$DPF_HELM_REPO" dpf-operator "$DPF_VERSION"
+  if [[ -n "${HBN_HELM_REPO_URL:-}" && -n "${HBN_HELM_CHART_VERSION:-}" ]]; then
+    check_repo_chart "HBN chart" hbn-repository "$HBN_HELM_REPO_URL" doca-hbn "$HBN_HELM_CHART_VERSION"
+  fi
+  check_oci_chart "DPU worker config" "$DPU_WORKER_CONFIG_CHART" "$DPU_WORKER_CONFIG_VERSION"
+  check_oci_chart "Maintenance operator" "$MAINTENANCE_OPERATOR_CHART" "$MAINTENANCE_OPERATOR_VERSION"
+  check_oci_chart "DPF HCP provisioner chart" "$DPF_HCP_PROVISIONER_CHART" "$DPF_HCP_PROVISIONER_VERSION"
+  [[ -n "${GRAFANA_OPERATOR_CHART:-}" ]] \
+    && check_oci_chart "Grafana operator" "$GRAFANA_OPERATOR_CHART" "$GRAFANA_OPERATOR_VERSION"
+  if ! is_zero_trust && [[ -n "${OVN_TEMPLATE_CHART_URL:-}" ]]; then
+    # The OVN chart is installed by the injector phase, which refuses to run
+    # in zero-trust mode.
+    check_oci_chart "OVN-Kubernetes injector" "${OVN_TEMPLATE_CHART_URL}/ovn-kubernetes-chart" "$OVN_CHART_VERSION"
+  fi
+
+  # Container images.
+  if [[ -n "${DPF_HCP_PROVISIONER_IMAGE_REPO:-}" && -n "${DPF_HCP_PROVISIONER_IMAGE_TAG:-}" ]]; then
+    check_image_tag "DPF HCP provisioner image" "${DPF_HCP_PROVISIONER_IMAGE_REPO}:${DPF_HCP_PROVISIONER_IMAGE_TAG}"
+  fi
+  if [[ -n "${HBN_IMAGE_REPO:-}" && -n "${HBN_IMAGE_TAG:-}" ]]; then
+    check_image_tag "HBN image" "${HBN_IMAGE_REPO}:${HBN_IMAGE_TAG}"
+  fi
+  if ! oc adm release info "$OCP_RELEASE_IMAGE" >/dev/null 2>&1; then
+    artifact_check_failed "Hosted OpenShift release: ${OCP_RELEASE_IMAGE} does not resolve"
+  fi
+
+  # BFB bundle.
+  check_url "BFB bundle" "$BFB_URL"
+
+  # OLM operators.
+  check_olm_csv "GitOps operator" openshift-gitops-operator "$GITOPS_OPERATOR_CHANNEL" "$GITOPS_OPERATOR_CSV"
+
+  if ((${#ARTIFACT_FAILURES[@]} > 0)); then
+    printf '  - %s\n' "${ARTIFACT_FAILURES[@]}"
+    die "Pinned artifact validation failed (${#ARTIFACT_FAILURES[@]} item(s) above). Bump the pin in .env or wait for the artifact to be published."
+  fi
+  log "All pinned external artifacts resolve"
+}
+
 print_zero_trust_next_steps() {
   local dpu_node
   local dpu_nodes=()

@@ -103,7 +103,7 @@ Each phase can be run on its own, and each one is safe to re-run:
 
 | Target | What it does |
 | --- | --- |
-| `make preflight` | Checks tools, kubeconfig, NFD, and Hypershift; in `zero-trust` mode also validates the Zero Trust configuration |
+| `make preflight` | Checks tools, kubeconfig, NFD, and Hypershift, and resolves every pinned external artifact (Helm charts, container images, the BFB, operator CSVs); in `zero-trust` mode also validates the Zero Trust configuration |
 | `make platform` | Installs dpu-worker-config, cert-manager, MetalLB, OpenShift GitOps, and the maintenance operator |
 | `make cluster-prep` | Configures NFD and MetalLB, creates the Argo CD instance, and enables global IP forwarding |
 | `make dpf` | Installs the DPF operator and applies `DPFOperatorConfig`; enables kube-apiserver bootstrap-token auth for the DPU agents (both modes); in `zero-trust` mode also powers on each server chassis through its BMC, applies the DPU inventory (`DPUDiscovery` or `DPUDevice`/`DPUNode`), and resets granular DPU BMC host privilege controls to `Default` |
