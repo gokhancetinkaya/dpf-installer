@@ -28,6 +28,7 @@ ENV_VARS=(
   BFB_BSP
   BFB_DOCA
   BFB_UEFI
+  BFB_NIC_FW
   OVN_MTU
   OVN_POD_NETWORK
   OVN_SERVICE_NETWORK
@@ -83,6 +84,25 @@ log() {
 die() {
   printf 'ERROR: %s\n' "$*" >&2
   exit 1
+}
+
+# Mirrors all script output (stdout and stderr) to a per-run log file under
+# generated/logs/ while leaving the console output unchanged. The first
+# caller in a process tree wins: install.sh starts one log for the whole
+# install and exports DPF_LOG_FILE, so every phase script it invokes sees the
+# variable and skips starting its own; a phase run on its own (`make
+# preflight`, ...) writes its own file. Best effort: without tee, or when
+# generated/logs cannot be created, output is simply not mirrored.
+start_logging() {
+  local name="${1:-phase}"
+  [[ -n "${DPF_LOG_FILE:-}" ]] && return 0
+  command -v tee >/dev/null 2>&1 || return 0
+  local dir="${ROOT}/generated/logs"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  chmod 700 "$dir" 2>/dev/null || true
+  export DPF_LOG_FILE="${dir}/${name}-$(date +%Y%m%d-%H%M%S).log"
+  exec > >(tee -a -- "$DPF_LOG_FILE") 2>&1
+  log "Mirroring output to ${DPF_LOG_FILE}"
 }
 
 strip_quotes() {
@@ -473,7 +493,7 @@ check_dpu_hardware_bmc() {
   command -v curl >/dev/null 2>&1 || { log "WARNING: curl not found; skipping the BMC DPU hardware check"; return 0; }
   local rf=(-s -k -f -u "${bmc_user}:${bmc_password}" --connect-timeout 5 --max-time 15)
   local out chassis_list candidate detail ch="" pcie_col dev id bus buses="" count=0
-  local adapters adapter ports serial dev_failed=0 adapter_failed=0
+  local adapters adapter ports serial fw dev_failed=0 adapter_failed=0
   out="$(curl "${rf[@]}" "https://${bmc_ip}/redfish/v1/Chassis" 2>/dev/null)" || true
   if [[ -z "$out" ]]; then
     log "WARNING: BMC ${bmc_ip} did not answer Redfish (unreachable, or the credentials were rejected); skipping the BMC DPU hardware check"
@@ -533,6 +553,9 @@ check_dpu_hardware_bmc() {
     # DPU serial number; no second fetch is needed.
     ports="$(grep -o '"NetworkPorts@odata.count": *[0-9]*' <<<"$detail" | grep -o '[0-9]*$')"
     serial="$(grep -o '"SerialNumber": *"[^"]*"' <<<"$detail" | head -1 | cut -d'"' -f4 | tr -d ' ')"
+    # The same document carries the adapter's firmware package version (the
+    # ConnectX firmware the DPU currently runs), when the BMC reports one.
+    fw="$(grep -o '"FirmwarePackageVersion": *"[^"]*"' <<<"$detail" | head -1 | cut -d'"' -f4 | tr -d ' ')"
     if [[ -z "$ports" ]]; then
       log "WARNING: BMC ${bmc_ip} does not report a port count for its BlueField-3; the workers phase verifies it"
       return 0
@@ -541,6 +564,7 @@ check_dpu_hardware_bmc() {
       die "The BlueField-3 in the inventory of BMC ${bmc_ip} reports ${ports} network port(s). Only dual-port BlueField-3 DPUs (B3240, B3220, or B3210) are supported; single-port SKUs such as B3140L are outside the supported model list."
     fi
     log "BMC ${bmc_ip}: one dual-port BlueField-3 DPU confirmed${serial:+ (serial ${serial})}"
+    check_dpu_nic_firmware "the BlueField-3 at BMC ${bmc_ip}${serial:+ (serial ${serial})}" "$fw"
     return 0
   done < <(grep -o '"/redfish/v1/Chassis/[^"]*/NetworkAdapters/[^"]*"' <<<"$adapters" | tr -d '"')
   if (( adapter_failed )); then
@@ -1467,6 +1491,60 @@ print(len(eth))
 ' 2>/dev/null
 }
 
+# Prints the ConnectX (NIC) firmware version of a DPU, read through the DPU
+# BMC's Redfish firmware inventory (UpdateService/FirmwareInventory/DPU_NIC),
+# or nothing when it cannot be read. The BMC reads it from the NIC over
+# NCSI, so it is available before the DPU OS exists. The NIC firmware is
+# what the mlx5 driver runs on during the generic RHCOS boot, before the
+# bluefield-ocp layer updates it: a firmware the driver cannot switch to
+# switchdev mode on fails provisioning with mlx5_core error -110
+# (NVIDIA-1811).
+dpu_bmc_nic_fw_version() {
+  local bmc_ip="$1"
+  dpu_bmc_redfish_value "$bmc_ip" \
+    "redfish/v1/UpdateService/FirmwareInventory/DPU_NIC" "Version" || true
+}
+
+# Logs the boot-chain (ATF, BSP, UEFI) and installed OS image versions of a
+# DPU through its BMC Redfish firmware inventory. Informational audit trail
+# only: the BFB re-flashes all of these before the DPU boots, so unlike the
+# NIC firmware they cannot affect provisioning. Entries the BMC does not
+# report are skipped silently. Zero Trust only: it queries the DPU's own BMC,
+# and a host chassis BMC does not expose the DPU's boot-chain inventory.
+dpu_bmc_log_firmware_inventory() {
+  local bmc_ip="$1" label="$2" id version
+  for id in DPU_ATF DPU_BSP DPU_UEFI DPU_OS; do
+    version="$(dpu_bmc_redfish_value "$bmc_ip" "redfish/v1/UpdateService/FirmwareInventory/${id}" "Version" || true)"
+    [[ -n "$version" ]] || continue
+    log "${label}: ${id} ${version}"
+  done
+}
+
+# Logs the NIC firmware version one DPU runs and warns when it differs from
+# the BFB_NIC_FW pin. Best effort and never fatal: Redfish (and the BMC's
+# NCSI channel behind it) exposes the version but not whether the mlx5 driver
+# can switch it to switchdev mode, and the versions known to differ there
+# (32.49.1014 good, 32.49.1120 bad, NVIDIA-1811) share the same major.minor,
+# so the version alone cannot decide support. A mismatch is only a warning:
+# the first boot runs on the installed firmware and only the bluefield-ocp
+# layer updates it afterwards.
+check_dpu_nic_firmware() {
+  local label="$1" version="$2"
+  if [[ -z "$version" ]]; then
+    log "WARNING: the NIC firmware version of ${label} could not be read; skipping its firmware check"
+    return 0
+  fi
+  if [[ -z "${BFB_NIC_FW:-}" ]]; then
+    log "${label} runs NIC firmware ${version} (BFB_NIC_FW unset; skipping the version comparison)"
+    return 0
+  fi
+  if [[ "$version" == "$BFB_NIC_FW" ]]; then
+    log "${label} runs NIC firmware ${version}, matching BFB_NIC_FW"
+  else
+    log "WARNING: ${label} runs NIC firmware ${version}, but BFB_NIC_FW pins ${BFB_NIC_FW}. The first boot runs on the installed firmware: when the mlx5 driver cannot switch it to switchdev mode it fails with error -110 and provisioning stalls before the bluefield-ocp layer can update it (NVIDIA-1811). Pre-flash the DPU (scripts/dpu-test.sh --reflash) or correct BFB_NIC_FW if the pin is stale."
+  fi
+}
+
 # Prints one dotted key's value from a JSON document on a DPU BMC, or
 # nothing when the document or key is unreadable.
 dpu_bmc_redfish_value() {
@@ -2031,6 +2109,34 @@ check_zero_trust_bmc_reachability() {
     fi
   done < <(list_dpu_serial_variables)
   rm -f "$cfg"
+}
+
+# Best-effort, non-fatal: reads the NIC firmware version of every statically
+# configured DPU through its own BMC (Redfish firmware inventory, DPU_NIC)
+# and warns when it does not match the BFB_NIC_FW pin (NVIDIA-1811: a NIC
+# firmware the mlx5 driver cannot switch to switchdev mode on fails
+# provisioning with error -110 before the bluefield-ocp layer updates it).
+# The same pass also logs each DPU's boot-chain and OS image versions as an
+# informational pre-install audit trail (see dpu_bmc_log_firmware_inventory).
+# Skipped in scanning mode, where the DPU BMC IPs are not known individually
+# before DPF discovery runs, and silently skipped if curl or python3 are
+# unavailable.
+check_zero_trust_dpu_nic_firmware() {
+  [[ "$ZT_DPU_DISCOVERY_MODE" == "static" ]] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+
+  local serial_var serial bmc_ip_var bmc_ip version
+  while IFS= read -r serial_var; do
+    serial="${!serial_var}"
+    [[ -n "$serial" ]] || continue
+    bmc_ip_var="${serial_var%_SERIAL}_BMC_IP"
+    bmc_ip="${!bmc_ip_var:-}"
+    [[ -n "$bmc_ip" ]] || continue
+    version="$(dpu_bmc_nic_fw_version "$bmc_ip")"
+    check_dpu_nic_firmware "DPU ${serial} (BMC ${bmc_ip})" "$version"
+    dpu_bmc_log_firmware_inventory "$bmc_ip" "DPU ${serial}"
+  done < <(list_dpu_serial_variables)
 }
 
 # ---------------------------------------------------------------------------

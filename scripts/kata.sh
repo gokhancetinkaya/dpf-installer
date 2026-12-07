@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+start_logging kata
 
 OSC_NAMESPACE="openshift-sandboxed-containers-operator"
 SRIOV_DP_CONFIG_CR_NAME="bf3-vfs"

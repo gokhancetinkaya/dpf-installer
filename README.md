@@ -6,6 +6,8 @@ It does not create the management cluster. Point it at a cluster that is already
 
 `make install` prepares the management cluster, installs the DPF operator and DPU services, and creates a hosted control plane for the DPU cluster. In the default `host-trusted` mode it also installs the OVN-Kubernetes VF resource injector and provisions the first DPU worker nodes as `BareMetalHost`s. In `zero-trust` mode (see below) DPF provisions DPUs directly over Redfish instead, so those two phases are skipped. Dashboards are a separate step.
 
+Every run also mirrors its full output to a log file under `generated/logs/`: `make install` writes one `install-<timestamp>.log` covering every phase it runs, and each phase or auxiliary target run on its own (`make preflight`, `make verify`, `make external-reboot`, ...) writes its own `<name>-<timestamp>.log`.
+
 ## Prerequisites
 
 On the machine that runs the installer:
@@ -103,7 +105,7 @@ Each phase can be run on its own, and each one is safe to re-run:
 
 | Target | What it does |
 | --- | --- |
-| `make preflight` | Checks tools, kubeconfig, NFD, and Hypershift, and resolves every pinned external artifact (Helm charts, container images, the BFB, operator CSVs); in `zero-trust` mode also validates the Zero Trust configuration |
+| `make preflight` | Checks tools, kubeconfig, NFD, and Hypershift, resolves every pinned external artifact (Helm charts, container images, the BFB, operator CSVs), and reads each DPU's installed ConnectX firmware over Redfish to warn before an install that would fail on it; in `zero-trust` mode also validates the Zero Trust configuration |
 | `make platform` | Installs dpu-worker-config, cert-manager, MetalLB, OpenShift GitOps, and the maintenance operator |
 | `make cluster-prep` | Configures NFD and MetalLB, creates the Argo CD instance, and enables global IP forwarding |
 | `make dpf` | Installs the DPF operator and applies `DPFOperatorConfig`; enables kube-apiserver bootstrap-token auth for the DPU agents (both modes); in `zero-trust` mode also powers on each server chassis through its BMC, applies the DPU inventory (`DPUDiscovery` or `DPUDevice`/`DPUNode`), and resets granular DPU BMC host privilege controls to `Default` |
@@ -334,6 +336,33 @@ reports a port count other than two. Hosts whose BMC does not expose these
 inventories, or that cannot be reached, fall back to the same check against
 DPF discovery in the workers phase.
 
+### DPU NIC firmware check
+
+A BlueField-3 running a ConnectX firmware the mlx5 driver cannot switch to
+switchdev mode on fails provisioning during the generic RHCOS boot, with
+`mlx5_core ... error -110` in the kernel log, before the bluefield-ocp layer
+can update the firmware (NVIDIA-1811; version 32.49.1120 is one such
+firmware). Preflight reads every DPU's installed ConnectX firmware version
+and warns when it does not match `BFB_NIC_FW`:
+
+- `host-trusted`: through each worker BMC's network adapter inventory
+  (`FirmwarePackageVersion` of the BlueField-3 entry).
+- `zero-trust` with `ZT_DPU_DISCOVERY_MODE=static`: through each DPU's own
+  BMC, `GET /redfish/v1/UpdateService/FirmwareInventory/DPU_NIC`. In
+  scanning mode the DPU BMC addresses are not known before discovery runs,
+  so there is nothing to check yet. The same pass also logs each DPU's
+  boot-chain (ATF, BSP, UEFI) and installed OS image versions as an
+  informational pre-install audit trail; the BFB re-flashes all of those
+  before the DPU boots, so they cannot affect provisioning.
+
+The check is a warning, not a failure: Redfish reports the version but not
+whether the driver can switch it to switchdev mode, and the versions known
+to differ there (32.49.1014 good, 32.49.1120 bad) share the same
+major.minor, so the version alone cannot decide support. On a mismatch,
+pre-flash the DPU first (`scripts/dpu-test.sh --reflash`) or correct the
+`BFB_NIC_FW` pin if it is stale; leave `BFB_NIC_FW` empty to log the
+installed version without comparing it.
+
 ## Standalone DPU hardware validation
 
 `scripts/dpu-test.sh` is a self-contained tool for validating BlueField DPUs
@@ -377,6 +406,6 @@ For a failed DPU, the tool's output (plus the `--reflash` console log under
   `manifests/dpf/zero-trust/` and `manifests/dpu-services/zero-trust/` hold the Zero Trust-only
   manifests; everything else under `manifests/dpf/` and `manifests/dpu-services/` is host-trusted.
 - `scripts/` holds one script per phase, plus standalone operations (`external-reboot.sh`, `verify.sh`, `dpu-bmc.sh`). Shared helpers, including the Zero Trust helpers, are in `scripts/lib.sh`.
-- `generated/` is gitignored. Rendered manifests and other local output go there.
+- `generated/` is gitignored. Rendered manifests, run logs (`generated/logs/`), and other local output go there.
 
 `make render` writes the rendered manifests to `generated/manifests` without applying them.

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+start_logging hosted
 
 log "Phase: hosted"
 require_cmds oc helm envsubst

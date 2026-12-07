@@ -21,7 +21,8 @@ help:
 		'                           make install then skips the injector and workers phases.' \
 		'' \
 		'Phases (safe to re-run):' \
-		'  preflight       tools, kubeconfig, NFD, Hypershift, Zero Trust config validation' \
+		'  preflight       tools, kubeconfig, NFD, Hypershift, DPU NIC firmware check,' \
+	'                  Zero Trust config validation' \
 		'  platform        dpu-worker-config, cert-manager, MetalLB, GitOps, maintenance-operator' \
 		'  cluster-prep    NFD, MetalLB, Argo CD, global IP forwarding' \
 		'  dpf             dpf-operator, DPFOperatorConfig; Zero Trust: bootstrap-token auth,' \

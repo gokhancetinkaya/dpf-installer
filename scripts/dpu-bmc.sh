@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+start_logging dpu-bmc
 
 # Standalone DPU BMC operations that are also wired into the phase scripts:
 # - reset-privilege-controls (Zero Trust only) runs automatically at the end

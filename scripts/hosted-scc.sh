@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+start_logging hosted-scc
 
 log "Phase: hosted-scc"
 require_cmds oc

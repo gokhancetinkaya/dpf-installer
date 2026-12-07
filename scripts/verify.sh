@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+start_logging verify
 
 # Verifies the deployment end state. Zero Trust (ported from openshift-dpf's
 # verify-zt-deployment): every configured DPU reaches phase Ready and its

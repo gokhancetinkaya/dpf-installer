@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+start_logging preflight
 
 log "Phase: preflight"
 require_cmds oc helm envsubst
@@ -53,6 +54,7 @@ if is_zero_trust; then
   log "DPF_DEPLOYMENT_MODE=zero-trust: validating Zero Trust configuration"
   require_zero_trust
   check_zero_trust_bmc_reachability
+  check_zero_trust_dpu_nic_firmware
 fi
 
 log "Preflight ok"

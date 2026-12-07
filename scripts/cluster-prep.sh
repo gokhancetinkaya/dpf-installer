@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+start_logging cluster-prep
 
 log "Phase: cluster-prep"
 require_cmds oc envsubst

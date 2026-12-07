@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# -E (errtrace) so the ERR trap below also fires when set -e exits from
+# inside run_phase; without it the "install failed during <phase>" message
+# is never printed.
+set -euoE pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+start_logging install
 
 require_install_vars
 scripts="$(dirname "${BASH_SOURCE[0]}")"
