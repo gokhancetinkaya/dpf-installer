@@ -69,6 +69,12 @@ oc get pods -n dpf-operator-system
 
 if is_zero_trust; then
   configure_zero_trust_dpu_inventory
+  # Check every known DPU's NIC firmware here: in scanning mode these BMC
+  # addresses first become known now that discovery has created the
+  # DPUDevices (preflight cannot check them); static mode is re-checked in
+  # case a DPU was swapped since preflight. Warns only; see
+  # check_dpu_nic_firmware.
+  check_known_dpus_nic_firmware
   # After the inventory exists (scanning mode discovers the DPU BMC addresses
   # there), reset any granular DPU BMC host privilege control to Default so
   # the mlxprivhost host restriction is not rejected during provisioning.

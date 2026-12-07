@@ -2111,6 +2111,36 @@ check_zero_trust_bmc_reachability() {
   rm -f "$cfg"
 }
 
+# Best-effort, non-fatal: reads the NIC firmware version of every DPU this
+# install knows about — the static DPU<n>_BMC_IP inventory plus, outside
+# static mode, the DPUDevices discovery created — and warns on a BFB_NIC_FW
+# mismatch (see check_dpu_nic_firmware). Called at the end of the dpf phase,
+# where the scanning-mode BMC addresses first become known (preflight cannot
+# check them: discovery has not run yet); static mode is checked here again
+# in case a DPU was swapped between preflight and dpf.
+check_known_dpus_nic_firmware() {
+  is_zero_trust || return 0
+  command -v oc >/dev/null 2>&1 || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+
+  local bmc_ips bmc_ip version
+  local -A seen=()
+  bmc_ips="$(list_zero_trust_dpu_bmc_ips || true)"
+  if [[ -z "${bmc_ips//$'\n'/}" ]]; then
+    log "WARNING: no DPU BMC addresses are known; skipping the NIC firmware check"
+    return 0
+  fi
+  while IFS= read -r bmc_ip; do
+    [[ -n "$bmc_ip" ]] || continue
+    [[ -n "${seen[$bmc_ip]:-}" ]] && continue
+    seen["$bmc_ip"]=1
+    version="$(dpu_bmc_nic_fw_version "$bmc_ip")"
+    check_dpu_nic_firmware "DPU at BMC ${bmc_ip}" "$version"
+    dpu_bmc_log_firmware_inventory "$bmc_ip" "DPU at BMC ${bmc_ip}"
+  done <<<"$bmc_ips"
+}
+
 # Best-effort, non-fatal: reads the NIC firmware version of every statically
 # configured DPU through its own BMC (Redfish firmware inventory, DPU_NIC)
 # and warns when it does not match the BFB_NIC_FW pin (NVIDIA-1811: a NIC

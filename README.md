@@ -349,8 +349,10 @@ and warns when it does not match `BFB_NIC_FW`:
   (`FirmwarePackageVersion` of the BlueField-3 entry).
 - `zero-trust` with `ZT_DPU_DISCOVERY_MODE=static`: through each DPU's own
   BMC, `GET /redfish/v1/UpdateService/FirmwareInventory/DPU_NIC`. In
-  scanning mode the DPU BMC addresses are not known before discovery runs,
-  so there is nothing to check yet. The same pass also logs each DPU's
+  scanning mode the DPU BMC addresses are not known until discovery runs, so
+  there the check runs at the end of the `dpf` phase, once `DPUDiscovery`
+  has created the `DPUDevice`s (static mode is re-checked there too, in case
+  a DPU was swapped since preflight). The same pass also logs each DPU's
   boot-chain (ATF, BSP, UEFI) and installed OS image versions as an
   informational pre-install audit trail; the BFB re-flashes all of those
   before the DPU boots, so they cannot affect provisioning.
