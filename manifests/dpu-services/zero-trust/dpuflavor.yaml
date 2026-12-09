@@ -61,7 +61,6 @@ spec:
         - LAG_RESOURCE_ALLOCATION=1
         - LINK_TYPE_P1=ETH
         - LINK_TYPE_P2=ETH
-        - EXP_ROM_UEFI_x86_ENABLE=1
   ovs:
     rawConfigScript: |
       #!/bin/bash

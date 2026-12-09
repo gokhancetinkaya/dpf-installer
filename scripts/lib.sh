@@ -67,6 +67,7 @@ ENV_VARS=(
   DPU_SERIAL_NUMBER
   DPU_BMC_IP
   DPU_VALUES
+  DPU_AGENT_CREDENTIAL_BLOCK
   KATA_RUNTIME_CLASS
   KATA_WORKER_ROLE
   KATA_RHCOS_LAYER_IMAGE
@@ -139,6 +140,7 @@ MANAGED_VARS=(
   HELM_TIMEOUT WAIT_SHORT WAIT_MEDIUM WAIT_CONDITIONS WAIT_HOSTED
   WORKER_JOIN_TIMEOUT DPU_READY_TIMEOUT APPLY_RETRIES
   DPF_DEPLOYMENT_MODE ZT_DPU_DISCOVERY_MODE
+  DPU_AGENT_BOOTSTRAP_CREDENTIAL
 )
 
 load_env() {
@@ -205,6 +207,28 @@ apply_derived() {
     *) die "DPF_DEPLOYMENT_MODE must be 'host-trusted' or 'zero-trust' (got '${DPF_DEPLOYMENT_MODE}')" ;;
   esac
   require_hosted_openshift_version_format
+
+  # DPU agents request their first client certificate either with a
+  # kube-apiserver bootstrap token (BootstrapToken, the DPF default; needs the
+  # kube-apiserver bootstrap-token-auth patch dpf.sh applies) or with a
+  # short-lived token for a per-DPU ServiceAccount (ServiceAccountToken, newer
+  # DPF builds such as the openshift-dpf ocp-workarounds stacks; no patch
+  # needed). Only stacks whose DPFOperatorConfig CRD has
+  # provisioningController.dpuAgentBootstrapCredential support the latter;
+  # the field is absent from GA v30.0.0, where the API server would prune it.
+  case "${DPU_AGENT_BOOTSTRAP_CREDENTIAL:-BootstrapToken}" in
+    BootstrapToken)
+      DPU_AGENT_CREDENTIAL_BLOCK=""
+      ;;
+    ServiceAccountToken)
+      DPU_AGENT_CREDENTIAL_BLOCK="    dpuAgentBootstrapCredential: ServiceAccountToken
+"
+      ;;
+    *)
+      die "DPU_AGENT_BOOTSTRAP_CREDENTIAL must be 'BootstrapToken' or 'ServiceAccountToken' (got '${DPU_AGENT_BOOTSTRAP_CREDENTIAL}')"
+      ;;
+  esac
+  export DPU_AGENT_BOOTSTRAP_CREDENTIAL DPU_AGENT_CREDENTIAL_BLOCK
 
   resolve_path_var KUBECONFIG
   resolve_path_var OPENSHIFT_PULL_SECRET
@@ -942,7 +966,12 @@ require_zero_trust() {
   require_vars ZT_DPU_BMC_ROOT_PASSWORD ZT_DPU_DISCOVERY_MODE ZT_CONTROL_PLANE_MTU \
     HBN_HELM_REPO_URL HBN_HELM_CHART_VERSION HBN_IMAGE_REPO HBN_IMAGE_TAG \
     ZT_HBN_POOL1_CIDR ZT_HBN_POOL2_CIDR ZT_HBN_LOOPBACK_CIDR
-  : "${ZT_AUTO_POWER_CYCLE:=false}"
+  # The chassis is DPU-only in Zero Trust (no BareMetalHost, no workloads),
+  # and the installer already power-cycles it unattended elsewhere in the
+  # flow (power-on, rshim/host-privilege restore), so the provisioning power
+  # cycle is automated by default too. Set ZT_AUTO_POWER_CYCLE=false in .env
+  # to power-cycle manually instead.
+  : "${ZT_AUTO_POWER_CYCLE:=true}"
   : "${WAIT_EXTERNAL_REBOOT:=1800}"
   export ZT_AUTO_POWER_CYCLE WAIT_EXTERNAL_REBOOT
   case "$ZT_AUTO_POWER_CYCLE" in
@@ -2208,6 +2237,13 @@ check_oci_chart() {
 # between preflight and install.
 check_repo_chart() {
   local label="$1" repo_alias="$2" repo_url="$3" chart="$4" version="$5" out
+  if [[ "$repo_url" == oci://* ]]; then
+    # OCI repositories have no index to add; query the chart reference directly.
+    if ! out="$(helm show chart "${repo_url}/${chart}" --version "$version" 2>&1)"; then
+      artifact_check_failed "${label}: chart ${chart} version ${version} not found in ${repo_url}"
+    fi
+    return 0
+  fi
   helm repo add --force-update "$repo_alias" "$repo_url" >/dev/null 2>&1
   if ! out="$(helm show chart "${repo_alias}/${chart}" --version "$version" 2>&1)"; then
     artifact_check_failed "${label}: chart ${chart} version ${version} not found in ${repo_url}"
@@ -2283,8 +2319,14 @@ check_pinned_artifacts() {
   if [[ -n "${HBN_IMAGE_REPO:-}" && -n "${HBN_IMAGE_TAG:-}" ]]; then
     check_image_tag "HBN image" "${HBN_IMAGE_REPO}:${HBN_IMAGE_TAG}"
   fi
+  # One retry with a pause: registries occasionally rate-limit anonymous pulls
+  # (quay.io returns 429 under repeated probing), which would otherwise fail
+  # preflight for a release that exists.
   if ! oc adm release info "$OCP_RELEASE_IMAGE" >/dev/null 2>&1; then
-    artifact_check_failed "Hosted OpenShift release: ${OCP_RELEASE_IMAGE} does not resolve"
+    sleep 15
+    if ! oc adm release info "$OCP_RELEASE_IMAGE" >/dev/null 2>&1; then
+      artifact_check_failed "Hosted OpenShift release: ${OCP_RELEASE_IMAGE} does not resolve"
+    fi
   fi
 
   # BFB bundle.

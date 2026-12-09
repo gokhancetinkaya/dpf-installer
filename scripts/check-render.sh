@@ -57,6 +57,14 @@ dpfconfig="${GENERATED_DIR}/dpf/dpfoperatorconfig.yaml"
 grep -F -q 'deploymentMode: host-trusted' "$dpfconfig" || die "DPFOperatorConfig is missing deploymentMode: host-trusted"
 awk '/cniInstaller:/{f=1} f && /disable:/{print; exit}' "$dpfconfig" | grep -F -q 'disable: false' \
   || die "DPFOperatorConfig cniInstaller is not enabled"
+if [[ "${DPU_AGENT_BOOTSTRAP_CREDENTIAL:-BootstrapToken}" == "ServiceAccountToken" ]]; then
+  grep -F -q 'dpuAgentBootstrapCredential: ServiceAccountToken' "$dpfconfig" \
+    || die "DPFOperatorConfig is missing dpuAgentBootstrapCredential: ServiceAccountToken"
+else
+  if grep -F -q 'dpuAgentBootstrapCredential' "$dpfconfig"; then
+    die "DPFOperatorConfig sets dpuAgentBootstrapCredential but DPU_AGENT_BOOTSTRAP_CREDENTIAL is not ServiceAccountToken"
+  fi
+fi
 
 ovn_iface="${GENERATED_DIR}/dpu-services/ovnk-if.yaml"
 grep -F -q 'interfaceType: patch' "$ovn_iface" || die "OVN DPUServiceInterface is not a patch interface"
@@ -92,6 +100,12 @@ grep -q '{{ ipaddresses.ip_lo.ip }}' "$hbn_out" || die "HBN Jinja template was s
 # these checks run regardless of the current DPF_DEPLOYMENT_MODE.
 zt_dpfconfig="${GENERATED_DIR}/dpf/zero-trust/dpfoperatorconfig.yaml"
 grep -F -q 'deploymentMode: zero-trust' "$zt_dpfconfig" || die "Zero Trust DPFOperatorConfig is missing deploymentMode"
+if [[ "${DPU_AGENT_BOOTSTRAP_CREDENTIAL:-BootstrapToken}" == "ServiceAccountToken" ]]; then
+  grep -F -q 'dpuAgentBootstrapCredential: ServiceAccountToken' "$zt_dpfconfig" \
+    || die "Zero Trust DPFOperatorConfig is missing dpuAgentBootstrapCredential: ServiceAccountToken"
+elif grep -F -q 'dpuAgentBootstrapCredential' "$zt_dpfconfig"; then
+  die "Zero Trust DPFOperatorConfig sets dpuAgentBootstrapCredential but DPU_AGENT_BOOTSTRAP_CREDENTIAL is not ServiceAccountToken"
+fi
 awk '/cniInstaller:/{f=1} f && /disable:/{print; exit}' "$zt_dpfconfig" | grep -F -q 'disable: false' \
   || die "Zero Trust DPFOperatorConfig cniInstaller is not enabled"
 grep -F -q 'installViaRedfish:' "$zt_dpfconfig" || die "Zero Trust DPFOperatorConfig is missing installViaRedfish"

@@ -15,9 +15,15 @@ if is_zero_trust; then
   power_on_zero_trust_hosts
 fi
 
-# DPU agents use a bootstrap-token kubeconfig in both deployment modes.
-# Enable it before the DPF operator starts provisioning.
-apply_dpu_agent_bootstrap_auth
+# DPU agents request their first client certificate with either a
+# kube-apiserver bootstrap token (BootstrapToken; the patch below enables the
+# matching kube-apiserver authentication) or a per-DPU ServiceAccount token
+# (ServiceAccountToken; no kube-apiserver override needed).
+if [[ "${DPU_AGENT_BOOTSTRAP_CREDENTIAL:-BootstrapToken}" == "ServiceAccountToken" ]]; then
+  log "DPU agents use per-DPU ServiceAccount tokens; skipping the kube-apiserver bootstrap-token patch"
+else
+  apply_dpu_agent_bootstrap_auth
+fi
 
 # The DPF chart comes either from a classic Helm repository or an OCI
 # registry (for example the quay.io/itsoiref development stack).

@@ -232,31 +232,28 @@ power cycle of the chassis, not just a DPU/ARM reboot. When that happens the
 DPU sits in the `Rebooting` phase and its `DPUNode` is annotated
 `provisioning.dpu.nvidia.com/dpunode-external-reboot-required=true`.
 
-By default `make install` prints `oc annotate dpunode ...
-provisioning.dpu.nvidia.com/dpunode-external-reboot-required-` instructions
-at the end instead of waiting. Watch `oc get dpu -A -w`, power-cycle each
-bare-metal host when its DPU reaches the `Rebooting` phase, then run the
-printed annotation command (or `make external-reboot`) to let provisioning
-continue.
-
-Set `ZT_AUTO_POWER_CYCLE=true` to have `make install` do this itself: it
-watches for any `DPUNode` requesting an external reboot, power-cycles the
-chassis over Redfish (the same `WORKER_COUNT`/`BMC_*` used to power them on
-initially), waits for the DPU BMCs to answer again, and clears the
-annotation, up to `WAIT_EXTERNAL_REBOOT` seconds. When a `DPU<n>_HOST`
-mapping is configured, only the chassis that DPUNode's DPU is plugged into
-is power-cycled; without a mapping every configured chassis is. This
-power-cycles real hardware unattended, so it defaults to off; only enable it
-once you're comfortable with that for every configured chassis. `make
-external-reboot` runs the same automation by itself at any time, independent
-of `ZT_AUTO_POWER_CYCLE`, if you want to trigger it on demand instead of
-re-running `make install`.
+`make install` handles this itself (`ZT_AUTO_POWER_CYCLE=true`, the
+default): it watches for any `DPUNode` requesting an external reboot,
+power-cycles the chassis over Redfish (the same `WORKER_COUNT`/`BMC_*` used
+to power them on initially), waits for the DPU BMCs to answer again, clears
+the annotation, and repeats if another round is needed, up to
+`WAIT_EXTERNAL_REBOOT` seconds. When a `DPU<n>_HOST` mapping is configured,
+only the chassis that DPUNode's DPU is plugged into is power-cycled;
+without a mapping every configured chassis is. This is safe to automate in
+Zero Trust: the chassis is DPU-only (no BareMetalHost, no workloads), and
+the installer already power-cycles it unattended during power-on and the
+pre-install rshim/host-privilege restore. Set `ZT_AUTO_POWER_CYCLE=false`
+to power-cycle manually instead — `make install` then prints the `oc
+annotate dpunode ... dpunode-external-reboot-required-` instructions at the
+end instead of waiting. `make external-reboot` runs the same automation by
+itself at any time, independent of `ZT_AUTO_POWER_CYCLE`, if you want to
+trigger it on demand instead of re-running `make install`.
 
 With `ZT_AUTO_POWER_CYCLE=true`, `make install` finishes by verifying the
 end state (`make verify`): it waits up to `DPU_READY_TIMEOUT` seconds for
 every configured DPU to reach phase `Ready`, for its hosted-cluster Node
 (named after the DPU) to be Ready, and for the hosted cluster to report
-stable. With `ZT_AUTO_POWER_CYCLE=false` (the default), run `make verify` by
+stable. With `ZT_AUTO_POWER_CYCLE=false`, run `make verify` by
 hand after the manual power cycle and `make external-reboot`. On timeout it
 prints each DPU's phase and the conditions that are not `True`.
 

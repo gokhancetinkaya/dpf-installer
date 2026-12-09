@@ -29,7 +29,7 @@ spec:
     dpuLinkerCachePath: /etc/ld.so.cache
     dpuOptLibraryPath: /usr/opt
   provisioningController:
-    enableDynamicBFCFGTemplates: true
+${DPU_AGENT_CREDENTIAL_BLOCK}    enableDynamicBFCFGTemplates: true
     hostAgentDNSPolicy: Default
     dmsTimeout: 900
   nodeSRIOVDevicePluginController:
