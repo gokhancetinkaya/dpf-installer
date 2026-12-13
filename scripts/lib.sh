@@ -29,6 +29,7 @@ ENV_VARS=(
   BFB_DOCA
   BFB_UEFI
   BFB_NIC_FW
+  BFB_BMC_FW
   OVN_MTU
   OVN_POD_NETWORK
   OVN_SERVICE_NETWORK
@@ -50,6 +51,8 @@ ENV_VARS=(
   BMC_IP
   GITOPS_OPERATOR_CHANNEL
   GITOPS_OPERATOR_CSV
+  CERT_MANAGER_OPERATOR_CSV
+  METALLB_OPERATOR_CSV
   ZT_DPU_DISCOVERY_NAME
   ZT_DPU_BMC_IP_RANGE_START
   ZT_DPU_BMC_IP_RANGE_END
@@ -140,6 +143,8 @@ MANAGED_VARS=(
   HELM_TIMEOUT WAIT_SHORT WAIT_MEDIUM WAIT_CONDITIONS WAIT_HOSTED
   WORKER_JOIN_TIMEOUT DPU_READY_TIMEOUT APPLY_RETRIES
   DPF_DEPLOYMENT_MODE ZT_DPU_DISCOVERY_MODE
+  HT_AUTO_POWER_CYCLE
+  PREFLIGHT_STRICT_ARTIFACTS
   DPU_AGENT_BOOTSTRAP_CREDENTIAL
 )
 
@@ -155,7 +160,7 @@ load_env() {
     if [[ "$v" =~ ^WORKER_[0-9]+_ ]]; then
       unset "$v"
     fi
-    if [[ "$v" =~ ^DPU[1-9][0-9]*_(SERIAL|BMC_IP|HOST)$ ]]; then
+    if [[ "$v" =~ ^DPU[1-9][0-9]*_(SERIAL|BMC_IP|HOST|OOB_IP)$ ]]; then
       unset "$v"
     fi
   done
@@ -188,6 +193,18 @@ apply_derived() {
     *) die "KATA_ENABLED must be 'true' or 'false' (got '${KATA_ENABLED}')" ;;
   esac
 
+  # Whether preflight fails the install when it cannot validate an
+  # in-cluster-verifiable artifact pin (OLM operator CSVs through
+  # PackageManifests). An unreadable catalog also means subscriptions
+  # cannot resolve into InstallPlans, so continuing guarantees a
+  # platform-phase timeout; strict is the safe default.
+  : "${PREFLIGHT_STRICT_ARTIFACTS:=true}"
+  export PREFLIGHT_STRICT_ARTIFACTS
+  case "$PREFLIGHT_STRICT_ARTIFACTS" in
+    true | false) ;;
+    *) die "PREFLIGHT_STRICT_ARTIFACTS must be 'true' or 'false' (got '${PREFLIGHT_STRICT_ARTIFACTS}')" ;;
+  esac
+
   require_vars \
     TARGETCLUSTER_API_SERVER_PORT CLUSTERS_NAMESPACE \
     PULL_SECRET_NAME SSH_KEY_SECRET_NAME WORKER_COUNT \
@@ -198,6 +215,7 @@ apply_derived() {
     DPF_HCP_PROVISIONER_CHART DPF_HCP_PROVISIONER_VERSION \
     GRAFANA_OPERATOR_CHART GRAFANA_OPERATOR_VERSION \
     GITOPS_OPERATOR_CHANNEL GITOPS_OPERATOR_CSV \
+    CERT_MANAGER_OPERATOR_CSV METALLB_OPERATOR_CSV \
     BFB_ATF BFB_BSP BFB_DOCA BFB_UEFI \
     HELM_TIMEOUT WAIT_SHORT WAIT_MEDIUM WAIT_CONDITIONS WAIT_HOSTED \
     WORKER_JOIN_TIMEOUT DPU_READY_TIMEOUT APPLY_RETRIES
@@ -301,6 +319,7 @@ require_common() {
     DPU_WORKER_CONFIG_VERSION MAINTENANCE_OPERATOR_VERSION \
     DPF_HELM_REPO DPF_VERSION OVN_CHART_VERSION DPF_HCP_PROVISIONER_VERSION \
     GITOPS_OPERATOR_CHANNEL GITOPS_OPERATOR_CSV \
+    CERT_MANAGER_OPERATOR_CSV METALLB_OPERATOR_CSV \
     TARGETCLUSTER_API_SERVER_PORT
   require_seconds WAIT_SHORT
   require_seconds WAIT_MEDIUM
@@ -573,15 +592,33 @@ check_dpu_hardware_bmc() {
       continue
     fi
     grep -qi 'bluefield' <<<"$detail" || continue
-    # The adapter document (one JSON line) carries the port count and the
-    # DPU serial number; no second fetch is needed.
-    ports="$(grep -o '"NetworkPorts@odata.count": *[0-9]*' <<<"$detail" | grep -o '[0-9]*$')"
+    # The port count comes from the adapter's NetworkPorts collection: the
+    # adapter document itself is unreliable for this (its count fields move
+    # between firmware releases and can appear more than once — nested Links
+    # sections carry their own NetworkPorts@odata.count — while the
+    # collection's member list is stable).
+    ports=""
+    if port_col="$(curl "${rf[@]}" "https://${bmc_ip}${adapter}/NetworkPorts" 2>/dev/null)" \
+      && grep -q '/NetworkPorts/' <<<"$port_col"; then
+      ports="$(grep -o '"/redfish/v1/Chassis/[^"]*/NetworkPorts/[^?"]*"' <<<"$port_col" | sort -u | grep -c . || true)"
+    fi
+    if [[ -z "$ports" || "$ports" == "0" ]]; then
+      ports="$(python3 -c 'import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+c = d.get("NetworkPorts@odata.count")
+if isinstance(c, int):
+    print(c)' <<<"$detail" 2>/dev/null || true)"
+    fi
+    # The adapter document (one JSON line) carries the DPU serial number
+    # and its firmware package version (the ConnectX firmware the DPU
+    # currently runs), when the BMC reports them.
     serial="$(grep -o '"SerialNumber": *"[^"]*"' <<<"$detail" | head -1 | cut -d'"' -f4 | tr -d ' ')"
-    # The same document carries the adapter's firmware package version (the
-    # ConnectX firmware the DPU currently runs), when the BMC reports one.
     fw="$(grep -o '"FirmwarePackageVersion": *"[^"]*"' <<<"$detail" | head -1 | cut -d'"' -f4 | tr -d ' ')"
-    if [[ -z "$ports" ]]; then
-      log "WARNING: BMC ${bmc_ip} does not report a port count for its BlueField-3; the workers phase verifies it"
+    if [[ ! "$ports" =~ ^[0-9]+$ ]]; then
+      log "WARNING: BMC ${bmc_ip} reports no unambiguous port count for its BlueField-3; the workers phase verifies it"
       return 0
     fi
     if [[ "$ports" != "2" ]]; then
@@ -607,6 +644,294 @@ dpus_all_ready() {
   for p in $phases; do
     [[ "$p" == "Ready" ]] || return 1
   done
+  return 0
+}
+
+# Chassis indexes that the workers wait loop already recovered once in this
+# run (SSH un-restrict + power cycle, see ensure_dpus_host_unrestricted). A
+# DPU that still reads RESTRICTED after its chassis is in here needs a
+# human; cycling again would loop forever. restore_host_trusted_dpus does
+# NOT prime this: its power cycle applies the BMC layer only, and its SSH
+# un-restrict (the step the loop's recovery centers on) may legitimately
+# have been skipped there because the DPU OS was still booting.
+DPU_TRUST_RECOVERED_CHASSIS=""
+
+# Prints every DMS pod with its node, one "node pod" pair per line, or
+# nothing when DPF has not created a DMS pod yet. The DMS pod is named
+# <node>-dms and runs the hostdriver image, whose tools expose the DPU's
+# enforced host trust state.
+dms_pods() {
+  command -v oc >/dev/null 2>&1 || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  oc get pods -n dpf-operator-system -o json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for item in data.get("items", []):
+    if item["metadata"]["name"].endswith("-dms"):
+        print(item["spec"].get("nodeName", "") + " " + item["metadata"]["name"])
+' 2>/dev/null || true
+}
+
+# Prints the enforced BlueField host trust level ("PRIVILEGED" or
+# "RESTRICTED") of the DPU served by the given DMS pod, or nothing when the
+# query cannot run: the pod is not up yet, the node's DPU PCI address is not
+# labeled (NFD labels it feature.node.kubernetes.io/dpu-0-pci-address), or
+# mlxprivhost fails for any other reason. Always returns 0 — the level is
+# the signal, an empty answer means "unknown yet" — because callers run
+# under set -e and must not die on a not-yet-observable DPU. The BMC
+# documents only show what was requested; this — mlxprivhost inside the DMS
+# pod DPF runs on the worker — is the only place the enforced level is
+# observable, and it is what DPF's Initialize Interface phase depends on: a
+# RESTRICTED DPU fails its capacity check with flint "MFE_NO_FLASH_DETECTED"
+# and stalls there.
+dms_host_trust_level() {
+  local node="$1" pod="$2" pci out level
+  [[ -n "$node" && -n "$pod" ]] || return 0
+  command -v oc >/dev/null 2>&1 || return 0
+  pci="$(oc get node "$node" \
+    -o jsonpath='{.metadata.labels.feature\.node\.kubernetes\.io/dpu-0-pci-address}' 2>/dev/null || true)"
+  if [[ -z "$pci" ]]; then
+    # NFD prunes its labels while a node is down, so right after a (re)boot
+    # the DPU CR's dpudevice-pciAddress label — set at the same time DPF
+    # creates the DMS pod — is the more dependable source.
+    pci="$(oc get dpu -n dpf-operator-system -o json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for item in data.get("items", []):
+    labels = item["metadata"].get("labels") or {}
+    if labels.get("provisioning.dpu.nvidia.com/dpunode-name") == sys.argv[1]:
+        print(labels.get("provisioning.dpu.nvidia.com/dpudevice-pciAddress", ""))
+        break
+' "$node" 2>/dev/null || true)"
+  fi
+  [[ -n "$pci" ]] || return 0
+  pci="${pci//-/:}.0"
+  out="$(oc exec -n dpf-operator-system "$pod" -c dms -- mlxprivhost -d "$pci" q 2>/dev/null || true)"
+  level="$(sed -n 's/^level[[:space:]]*:[[:space:]]*//p' <<<"$out")"
+  case "$level" in
+    PRIVILEGED | RESTRICTED) printf '%s' "$level" ;;
+  esac
+  return 0
+}
+
+# Safety net for a DPU that still enforces the Zero Trust host restriction.
+# The restriction is latched by the DPU's embedded ARM with mlxprivhost
+# during Zero Trust provisioning and lives in the NIC's persistent
+# configuration: no DPU BMC privilege setting clears it, and it survives
+# chassis power cycles, MCU resets, and AC removal. Only 'mlxprivhost ... p'
+# run on the DPU OS itself (the trusted side) clears it, followed by a
+# chassis power cycle. restore_host_trusted_dpus does exactly that
+# automatically whenever a DPU<n>_OOB_IP is configured; this loop is the
+# safety net for a DPU that reads RESTRICTED anyway mid-provisioning, where
+# the enforcement is observable from the host (mlxprivhost in the DMS pod).
+# Called every iteration of the workers wait loop with the chassis index of
+# the worker being waited on. Returns 0 while every DPU with a DMS pod
+# reads PRIVILEGED (or its level is not observable yet). On a RESTRICTED
+# DPU it tries the SSH un-restrict and, when that clears it, power-cycles
+# the chassis (gated by HT_AUTO_POWER_CYCLE) and returns 0 so the loop
+# keeps waiting. When the chassis was already cycled for this, automatic
+# recovery is disabled, or SSH fails, it dies with the manual procedure —
+# the deployment would otherwise stall in Initialize Interface until
+# DPU_READY_TIMEOUT.
+ensure_dpus_host_unrestricted() {
+  local chassis_index="$1"
+  local node pod level restricted_node="" unrestricted=0 unknown=0 result
+  command -v oc >/dev/null 2>&1 || return 0
+  while read -r node pod; do
+    [[ -n "$node" ]] || continue
+    level="$(dms_host_trust_level "$node" "$pod" || true)"
+    if [[ -z "$level" ]]; then
+      unknown=$((unknown + 1))
+    elif [[ "$level" == "RESTRICTED" ]]; then
+      restricted_node="$node"
+    else
+      unrestricted=$((unrestricted + 1))
+    fi
+  done < <(dms_pods)
+  [[ -n "$restricted_node" ]] || return 0
+  log "DPU on node ${restricted_node} enforces the Zero Trust host restriction (mlxprivhost level RESTRICTED):"
+  log "flash access from the host is blocked, so DPF will stall in the Initialize Interface phase."
+  if [[ "$DPU_TRUST_RECOVERED_CHASSIS" == *" $chassis_index "* ]]; then
+    die "The DPU on node ${restricted_node} is still restricted after the automated recovery ran. $(dpu_unrestrict_instructions)"
+  fi
+  if [[ "${HT_AUTO_POWER_CYCLE:-true}" != "true" ]]; then
+    die "HT_AUTO_POWER_CYCLE=false. $(dpu_unrestrict_instructions)"
+  fi
+  result="$(dpu_try_unrestrict "$restricted_node" || true)"
+  case "$result" in
+    cleared)
+      log "Power-cycling server chassis $(host_bmc_label "$chassis_index") so the cleared restriction takes effect"
+      ;;
+    privileged)
+      # The ARM side already reads PRIVILEGED while the host read
+      # RESTRICTED, so the host view has not converged yet; a cycle makes
+      # it (and is required anyway when the restriction used --disable_*
+      # flags).
+      log "The DPU OS already reads PRIVILEGED; power-cycling server chassis $(host_bmc_label "$chassis_index") so the host-side view converges"
+      ;;
+    *)
+      die "Could not clear the Zero Trust host restriction on the DPU of node ${restricted_node} over SSH (see the warnings above). $(dpu_unrestrict_instructions)"
+      ;;
+  esac
+  chassis_graceful_power_cycle "$chassis_index"
+  DPU_TRUST_RECOVERED_CHASSIS+=" $chassis_index "
+  log "Recovery complete; the node boots back up, DPF retries provisioning, and the wait loop keeps watching"
+  return 0
+}
+
+# Prints the manual procedure for clearing the Zero Trust host restriction.
+# Embedded in die messages so every failure path explains the same,
+# complete steps.
+dpu_unrestrict_instructions() {
+  printf 'Clear it manually: set DPU<n>_OOB_IP in .env for that DPU and re-run make workers so the installer does this itself, or on the DPU OS run: sudo mlxprivhost -d /dev/mst/<pciconf device> p — then power-cycle the chassis (graceful shutdown, brief pause, power on) and re-run make workers.'
+}
+
+# Prints the DPU serial (DPUDevice name) DPF associates with the given
+# worker node, or nothing when no DPUDevice has been discovered for it yet.
+dpu_serial_for_node() {
+  local node="$1"
+  command -v oc >/dev/null 2>&1 || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  oc get dpudevices -n dpf-operator-system -o json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for item in data.get("items", []):
+    labels = item["metadata"].get("labels") or {}
+    if labels.get("provisioning.dpu.nvidia.com/dpunode-name") == sys.argv[1]:
+        print(item["metadata"]["name"])
+        break
+' "$node" 2>/dev/null || true
+}
+
+# Prints the DMS pod name DPF runs on the given node, or nothing.
+dms_pod_for_node() {
+  local node="$1" pair
+  while read -r pair; do
+    if [[ "${pair%% *}" == "$node" ]]; then
+      printf '%s' "${pair#* }"
+      return 0
+    fi
+  done < <(dms_pods)
+  return 0
+}
+
+# Prints every IPv4 address the DPU OS announces on its RShim console login
+# banner (one per line, e.g. "oob_net0: 10.6.136.222" or an uplink address),
+# by failing logins on the console until getty recycles and reprints its
+# banner (the addresses are not echoed before that). Best effort: prints
+# nothing when the DMS pod, its rshim container, or the console is
+# unavailable.
+dpu_console_ips() {
+  local node="$1" pod
+  pod="$(dms_pod_for_node "$node")"
+  [[ -n "$pod" ]] || return 0
+  oc exec -n dpf-operator-system "$pod" -c rshim -- sh -c '
+exec 3<>/dev/rshim0/console 2>/dev/null || exit 0
+( sleep 1; i=0; while [ $i -lt 8 ]; do printf "zz\n" >&3; sleep 2; i=$((i+1)); done ) &
+timeout 18 cat <&3
+' 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | sort -u || true
+}
+
+# Waits until the DPU OS's sshd answers SSH at the given address, up to
+# timeout_s seconds. The DPU OS boots minutes after the chassis (and its
+# BMC) power on, so callers that need to reach it right after a power-on
+# must wait for it instead of treating it as unreachable.
+dpu_wait_dpu_os_ssh() {
+  local oob_ip="$1" timeout_s="$2" key="${SSH_KEY:-}" start=$SECONDS
+  [[ "$key" == *.pub ]] && key="${key%.pub}"
+  [[ -n "$key" && -f "$key" ]] || return 1
+  while true; do
+    if ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 "core@${oob_ip}" true >/dev/null 2>&1; then
+      return 0
+    fi
+    ((SECONDS - start >= timeout_s)) && return 1
+    sleep 15
+  done
+}
+
+# Runs the documented Zero Trust host-restriction removal on the DPU OS over
+# SSH (as the RHCOS 'core' user with the cluster SSH_KEY, which the
+# provisioner bakes into the DPU OS ignition, so this works without extra
+# credentials). Prints "cleared" when the DPU was RESTRICTED and now reads
+# PRIVILEGED, "privileged" when it already read PRIVILEGED, and nothing
+# when SSH failed or the installed DPU OS has no MFT tools. Never trusts
+# the command's success blindly: the resulting level is re-read and
+# verified.
+dpu_unrestrict_via_ssh() {
+  local oob_ip="$1" out before after key="${SSH_KEY:-}"
+  [[ -n "$oob_ip" ]] || return 0
+  # SSH_KEY points at the public key (it feeds the ssh-key secret); ssh
+  # needs the private half sitting next to it.
+  [[ "$key" == *.pub ]] && key="${key%.pub}"
+  [[ -n "$key" && -f "$key" ]] || return 0
+  out="$(ssh -i "$key" \
+    -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
+    "core@${oob_ip}" '
+dev=$(ls /dev/mst/*pciconf* 2>/dev/null | head -n1)
+if [ -z "$dev" ]; then
+  command -v mst >/dev/null 2>&1 && sudo mst start >/dev/null 2>&1
+  dev=$(ls /dev/mst/*pciconf* 2>/dev/null | head -n1)
+fi
+[ -n "$dev" ] || { echo NO_MST; exit 1; }
+sudo mlxprivhost -d "$dev" q 2>/dev/null | sed -n "s/^level[[:space:]]*:[[:space:]]*//p"
+sudo mlxprivhost -d "$dev" p >/dev/null 2>&1 || { echo UNRESTRICT_FAILED; exit 1; }
+sudo mlxprivhost -d "$dev" q 2>/dev/null | sed -n "s/^level[[:space:]]*:[[:space:]]*//p"
+' 2>/dev/null || true)"
+  before="$(sed -n '1p' <<<"$out")"
+  after="$(sed -n '2p' <<<"$out")"
+  case "$out" in
+    *NO_MST* | *UNRESTRICT_FAILED*)
+      log "WARNING: the DPU OS at ${oob_ip} could not clear the restriction (no MFT tools on the installed image, or mlxprivhost failed)"
+      return 0
+      ;;
+  esac
+  if [[ "$before" == "RESTRICTED" && "$after" == "PRIVILEGED" ]]; then
+    printf 'cleared'
+    return 0
+  fi
+  if [[ "$before" == "PRIVILEGED" ]]; then
+    printf 'privileged'
+    return 0
+  fi
+  return 0
+}
+
+# Tries the SSH un-restrict for the DPU of the given worker node: first the
+# explicitly configured DPU<n>_OOB_IP, then every address the DPU OS
+# announces on its console banner. Prints the first "cleared"/"privileged"
+# result, or nothing when every attempt failed (each attempt logs why).
+dpu_try_unrestrict() {
+  local node="$1" serial oob_ip ip result
+  serial="$(dpu_serial_for_node "$node")"
+  if [[ -n "$serial" ]]; then
+    oob_ip="$(dpu_oob_ip_for_serial "$serial")"
+    if [[ -n "$oob_ip" ]]; then
+      result="$(dpu_unrestrict_via_ssh "$oob_ip" || true)"
+      if [[ -n "$result" ]]; then
+        printf '%s' "$result"
+        return 0
+      fi
+    fi
+  fi
+  while IFS= read -r ip; do
+    [[ -n "$ip" ]] || continue
+    result="$(dpu_unrestrict_via_ssh "$ip" || true)"
+    if [[ -n "$result" ]]; then
+      printf '%s' "$result"
+      return 0
+    fi
+  done < <(dpu_console_ips "$node")
   return 0
 }
 
@@ -641,7 +966,7 @@ compute_sriov_vf_ranges() {
 
 is_template() {
   case "$(basename "$1")" in
-    gitops-operator.yaml | nfd-instance.yaml | dpfoperatorconfig.yaml | dpuflavor-9000.yaml | dpuflavor-1500.yaml | bfb.yaml | ovn-k.yaml | dpuservice-nad.yaml | dpuservice-ipam.yaml | dpucluster.yaml | dpfhcpprovisioner.yaml | bmc-secret.yaml | baremetalhost.yaml | bmc-shared-password.yaml | dpudiscovery.yaml | dpudevice.yaml | dpunode.yaml | dpuflavor.yaml | dpuservicetemplate.yaml | hbn-configuration.yaml | nodesriovdevicepluginconfig.yaml | 03-iommu.yaml | 03-rhcos-layer.yaml | 04-kata-coldplug.yaml | 05-runtimeclass.yaml | 06-test-deployment.yaml)
+    cert-manager-operator.yaml | metallb-operator.yaml | gitops-operator.yaml | nfd-instance.yaml | dpfoperatorconfig.yaml | dpuflavor-9000.yaml | dpuflavor-1500.yaml | bfb.yaml | ovn-k.yaml | dpuservice-nad.yaml | dpuservice-ipam.yaml | dpucluster.yaml | dpfhcpprovisioner.yaml | bmc-secret.yaml | baremetalhost.yaml | bmc-shared-password.yaml | dpudiscovery.yaml | dpudevice.yaml | dpunode.yaml | dpuflavor.yaml | dpuservicetemplate.yaml | hbn-configuration.yaml | nodesriovdevicepluginconfig.yaml | 03-iommu.yaml | 03-rhcos-layer.yaml | 04-kata-coldplug.yaml | 05-runtimeclass.yaml | 06-test-deployment.yaml)
       return 0
       ;;
     *)
@@ -695,7 +1020,7 @@ apply_manifest() {
     if ((i == tries)); then
       die "oc apply failed for ${src#"${ROOT}/"}"
     fi
-    if ! grep -Eq 'no matches for kind|webhook|connection refused|the server could not find the requested resource|failed calling webhook|etcdserver|i/o timeout|TLS handshake timeout|the server is currently unable' <<<"$err"; then
+    if ! grep -Eq 'no matches for kind|webhook|connection refused|the server could not find the requested resource|failed calling webhook|etcdserver|i/o timeout|TLS handshake timeout|the server is currently unable|no such host|Temporary failure in name resolution|connection reset|context deadline exceeded|Client\.Timeout' <<<"$err"; then
       die "oc apply failed for ${src#"${ROOT}/"}"
     fi
     log "Retrying ${src#"${ROOT}/"} (${i}/${tries})"
@@ -733,6 +1058,41 @@ wait_pods_match() {
   done
 }
 
+# Approves the InstallPlan that installs the pinned CSV for a subscription
+# created with installPlanApproval: Manual. Only that plan is approved:
+# a plan OLM later resolves for a newer CSV in the channel stays
+# RequiresApproval, so a channel publishing a new version mid-install (or
+# overnight, between installs) can never swap the pinned version out from
+# under the run. Returns as soon as the pinned CSV reports phase Succeeded,
+# so re-runs over an already-installed CSV are a no-op.
+approve_installplan_for_csv() {
+  local ns="$1"
+  local csv="$2"
+  local start=$SECONDS ip phase names
+  while true; do
+    phase="$(oc get csv "$csv" -n "$ns" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    if [[ "$phase" == "Succeeded" ]]; then
+      log "CSV ${csv} is installed in ${ns}"
+      return 0
+    fi
+    while IFS= read -r ip; do
+      [[ -n "$ip" ]] || continue
+      phase="$(oc get "$ip" -n "$ns" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+      [[ "$phase" == "RequiresApproval" ]] || continue
+      names="$(oc get "$ip" -n "$ns" -o jsonpath='{.spec.clusterServiceVersionNames[*]}' 2>/dev/null || true)"
+      [[ " $names " == *" $csv "* ]] || continue
+      log "Approving InstallPlan ${ip#installplan.operators.coreos.com/} for ${csv}"
+      oc patch "$ip" -n "$ns" --type merge -p '{"spec":{"approved":true}}' >/dev/null
+    done < <(oc get installplans.operators.coreos.com -n "$ns" -o name 2>/dev/null)
+    if ((SECONDS - start >= WAIT_MEDIUM)); then
+      oc get installplans.operators.coreos.com -n "$ns" || true
+      oc get csv -n "$ns" || true
+      die "Timed out waiting for the ${csv} InstallPlan in ${ns} to install"
+    fi
+    sleep 5
+  done
+}
+
 wait_rollout() {
   local ns="$1"
   local deploy="$2"
@@ -755,6 +1115,56 @@ wait_rollout() {
   done
 }
 
+# Fails preflight unless every control-plane node reports Ready, waiting
+# up to WAIT_SHORT first (a control plane recovering from a reboot can take
+# a minute or two). The platform phase installs operators through OLM,
+# which cannot generate InstallPlans with a control-plane node down, so an
+# install started in that state fails ~12 minutes later in the platform
+# phase instead of here. Non-control-plane nodes are deliberately not
+# gated: a DPU worker node can legitimately be NotReady during installer-
+# driven scenarios (chassis powered off, mid-provisioning), and its
+# lifecycle is the workers phase's business.
+check_control_plane_nodes_ready() {
+  local start=$SECONDS out not_ready cp_count
+  while true; do
+    # One query prints "not_ready_list" and "control-plane node count".
+    out="$(oc get nodes -o json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+bad = []
+cp = 0
+for n in d.get("items") or []:
+    labels = n["metadata"].get("labels") or {}
+    is_cp = "node-role.kubernetes.io/control-plane" in labels or "node-role.kubernetes.io/master" in labels
+    if not is_cp:
+        continue
+    cp += 1
+    conds = {c["type"]: c["status"] for c in (n.get("status") or {}).get("conditions") or []}
+    if conds.get("Ready") != "True":
+        bad.append(n["metadata"]["name"])
+print(",".join(bad))
+print(cp)
+' 2>/dev/null || true)"
+    not_ready="$(sed -n '1p' <<<"$out")"
+    cp_count="$(sed -n '2p' <<<"$out")"
+    if [[ "${cp_count:-0}" -eq 0 ]]; then
+      die "No control-plane nodes were found in the node list. The node labels (node-role.kubernetes.io/control-plane) are missing, or the nodes API returned no items; the install cannot validate management cluster health."
+    fi
+    if [[ -z "$not_ready" ]]; then
+      log "Every control-plane node is Ready (${cp_count} control-plane nodes)"
+      return 0
+    fi
+    if ((SECONDS - start >= WAIT_SHORT)); then
+      die "Control-plane nodes not Ready: ${not_ready}. The platform phase installs operators through OLM, which cannot generate InstallPlans while a control-plane node is down, so the install would fail mid-platform. Fix the failing node(s), then re-run."
+    fi
+    log "Control-plane nodes not Ready: ${not_ready}; waiting up to ${WAIT_SHORT}s before failing (an OLM install cannot proceed while one is down)"
+    sleep 15
+  done
+}
+
 check_hypershift() {
   local enabled
   if ! oc get multiclusterengine mce >/dev/null 2>&1; then
@@ -771,14 +1181,48 @@ check_hypershift() {
   fi
 }
 
+# Transport-level oc failure texts (Go's net/http wrapped by oc): the
+# management API VIP can blip under provisioning network load or a VPN
+# reconnect, and a single failed poll must not kill an install that has
+# been waiting half an hour for its worker to join. Polling call sites
+# retry through oc_poll; permanent errors (RBAC, not found) fail as
+# before.
+OC_TRANSIENT_RE='Unable to connect to the server|i/o timeout|connection refused|connection reset|no route to host|network is unreachable|context deadline exceeded|Client\.Timeout|dial tcp|TLS handshake timeout|no such host|name resolution|unexpected EOF'
+
+# oc for polling loops: retries transport-level failures for up to
+# WAIT_SHORT, then gives up. stdout carries only the command output
+# (retry notices go to stderr), so the function is safe inside command
+# substitution.
+oc_poll() {
+  local out rc start=$SECONDS
+  while true; do
+    if out="$(oc "$@" 2>&1)"; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    rc=$?
+    if ! grep -Eq "$OC_TRANSIENT_RE" <<<"$out"; then
+      printf '%s\n' "$out" >&2
+      return "$rc"
+    fi
+    if ((SECONDS - start >= WAIT_SHORT)); then
+      printf 'oc %s keeps failing with a network error after %ss: %s\n' "$*" "$((SECONDS - start))" "$(head -n1 <<<"$out")" >&2
+      return "$rc"
+    fi
+    printf 'oc %s failed with a network error, retrying (%ss left of the budget): %s\n' "$*" "$((WAIT_SHORT - (SECONDS - start)))" "$(head -n1 <<<"$out")" >&2
+    sleep 5
+  done
+}
+
 approve_pending_csrs() {
   local pending
-  pending="$(oc get csr -o go-template='{{range .items}}{{if not .status}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}')"
+  pending="$(oc_poll get csr -o go-template='{{range .items}}{{if not .status}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}')"
   if [[ -z "${pending//[[:space:]]/}" ]]; then
     return 0
   fi
   log "Approving pending certificate signing requests"
-  printf '%s\n' "$pending" | xargs -r oc adm certificate approve
+  printf '%s\n' "$pending" | xargs -r oc adm certificate approve >/dev/null 2>&1 \
+    || log "WARNING: a certificate approval failed (API unreachable?); the poll retries it automatically"
 }
 
 use_worker() {
@@ -807,7 +1251,7 @@ node_is_ready() {
   local node="$1"
   local ready
   oc get node "$node" >/dev/null 2>&1 || return 1
-  ready="$(oc get node "$node" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')"
+  ready="$(oc_poll get node "$node" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')"
   [[ "$ready" == "True" ]]
 }
 
@@ -854,7 +1298,7 @@ new_ready_node() {
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
     [[ "$baseline" == *" $name "* ]] && continue
-    ready="$(oc get node "$name" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')"
+    ready="$(oc_poll get node "$name" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')"
     if [[ "$ready" == "True" ]]; then
       printf '%s\n' "$name"
       return 0
@@ -1129,13 +1573,48 @@ host_bmc_label() {
   printf '%s (%s)' "$HOST_BMC_NAME" "$HOST_BMC_IP"
 }
 
+# Performs one Redfish request against a server BMC, retrying transient
+# failures (no answer, 429, any 5xx) for up to WAIT_SERVER_BMC. A Dell
+# iDRAC commonly answers 503 for several minutes after a cold power-on,
+# while it restarts its Redfish services behind the still-booting host —
+# the same slow-POST window that delays power to the DPU slot. Permanent
+# failures (other 4xx) die immediately. Stores the raw response (body plus
+# status code, the bmc_redfish format) in the variable named by the fourth
+# argument; it returns the value through that variable (never stdout) so
+# the retry log lines stay out of any command substitution.
+host_bmc_redfish_persistent() {
+  local method="$1" url="$2" body="${3:-}" outvar="${4:-}"
+  [[ -n "$outvar" ]] || die "host_bmc_redfish_persistent: an output variable name is required (method url body outvar)"
+  # The locals below avoid the common response/body/code names on purpose:
+  # printf -v resolves the outvar name in this scope, and a local with the
+  # same name would shadow the caller's variable and silently drop the
+  # value.
+  local raw raw_code start=$SECONDS
+  while true; do
+    raw="$(host_bmc_redfish "$method" "$url" "$body")"
+    raw_code="$(bmc_redfish_code "$raw")"
+    if [[ "$raw_code" =~ ^2 ]]; then
+      printf -v "$outvar" '%s' "$raw"
+      return 0
+    fi
+    if [[ "$raw_code" =~ ^4 ]] && [[ "$raw_code" != "429" ]]; then
+      die "Server BMC Redfish ${url} returned HTTP ${raw_code}"
+    fi
+    if ((SECONDS - start >= ${WAIT_SERVER_BMC:-300})); then
+      die "Server BMC Redfish ${url} kept answering HTTP ${raw_code:-no answer} for ${WAIT_SERVER_BMC:-300}s. An iDRAC is transiently unavailable for minutes right after a cold boot; raise WAIT_SERVER_BMC in .env if this one is slower."
+    fi
+    log "Server BMC Redfish ${url} answered HTTP ${raw_code:-no answer}; retrying while the iDRAC settles (${WAIT_SERVER_BMC:-300}s budget)"
+    sleep 10
+  done
+}
+
 # Prints the Redfish path of the first ComputerSystem of a server chassis.
 # Dies when the BMC cannot be reached or lists no computer system.
 chassis_system_path() {
   local host_index="$1"
   load_host_bmc "$host_index"
   local response code body system_path
-  response="$(host_bmc_redfish GET "https://${HOST_BMC_IP}/redfish/v1/Systems")"
+  host_bmc_redfish_persistent GET "https://${HOST_BMC_IP}/redfish/v1/Systems" "" response
   code="$(bmc_redfish_code "$response")"
   body="$(bmc_redfish_body "$response")"
   [[ "$code" =~ ^2 ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) Redfish /Systems returned HTTP ${code}"
@@ -1163,16 +1642,16 @@ chassis_power_state() {
 chassis_reset() {
   local host_index="$1" reset_type="$2"
   load_host_bmc "$host_index"
-  local system_path response code body reset_path
+  local system_path code response body reset_path
   system_path="$(chassis_system_path "$host_index")"
-  response="$(host_bmc_redfish GET "https://${HOST_BMC_IP}${system_path}")"
+  host_bmc_redfish_persistent GET "https://${HOST_BMC_IP}${system_path}" "" response
   code="$(bmc_redfish_code "$response")"
   body="$(bmc_redfish_body "$response")"
   [[ "$code" =~ ^2 ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) Redfish ${system_path} returned HTTP ${code}"
   reset_path="$(printf '%s\n' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(((d.get("Actions") or {}).get("#ComputerSystem.Reset") or {}).get("target",""))')"
   [[ -n "$reset_path" ]] || die "Server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) has no Redfish reset action"
   log "Sending ${reset_type} to server chassis $(host_bmc_label "$host_index")"
-  response="$(host_bmc_redfish POST "https://${HOST_BMC_IP}${reset_path}" "{\"ResetType\":\"${reset_type}\"}")"
+  host_bmc_redfish_persistent POST "https://${HOST_BMC_IP}${reset_path}" "{\"ResetType\":\"${reset_type}\"}" response
   code="$(bmc_redfish_code "$response")"
   [[ "$code" =~ ^2 ]] || die "${reset_type} request to server BMC ${HOST_BMC_IP} (${HOST_BMC_NAME}) returned HTTP ${code}"
 }
@@ -1263,23 +1742,124 @@ dpu_bmc_probe() {
   return 0
 }
 
+# Attempts to restart a hung Redfish service (bmcweb) on a DPU BMC. The
+# eBMC's Redfish daemon occasionally hangs under sustained polling (seen on
+# BF-25.07-4): the BMC keeps answering ICMP and SSH — only HTTP dies — and
+# 'systemctl restart bmcweb' revives it. Best effort: logs either way and
+# never fails the caller; the wait's die message covers the manual path.
+# The password goes through a 0600 temp file for sshpass -f so it never
+# appears in a process listing, like bmc_redfish's curl config.
+restart_bmcweb() {
+  local bmc_ip="$1" passfile
+  command -v sshpass >/dev/null 2>&1 || {
+    log "WARNING: DPU BMC ${bmc_ip}: sshpass not found; 'ssh root@${bmc_ip} systemctl restart bmcweb' manually if its Redfish stays hung"
+    return 0
+  }
+  passfile="$(mktemp)"
+  chmod 600 "$passfile"
+  printf '%s\n' "$ZT_DPU_BMC_ROOT_PASSWORD" >"$passfile"
+  if sshpass -f "$passfile" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ConnectTimeout=8 -o PubkeyAuthentication=no "root@${bmc_ip}" 'systemctl restart bmcweb' >/dev/null 2>&1; then
+    log "DPU BMC ${bmc_ip}: restarted the hung bmcweb service over SSH"
+  else
+    log "WARNING: DPU BMC ${bmc_ip}: bmcweb restart over SSH failed (SSH refused, or credentials rejected); 'ssh root@${bmc_ip} systemctl restart bmcweb' manually if its Redfish stays hung"
+  fi
+  rm -f "$passfile"
+  return 0
+}
+
+# Reboots a DPU BMC entirely — out-of-band: host power and the NIC are
+# unaffected, stored configuration (RShim, privileges) persists, and the BMC
+# serves Redfish again one to two minutes after booting. Used when even a
+# bmcweb restart does not recover Redfish, because the wedge can sit deeper
+# than the web daemon. Best effort like restart_bmcweb: logs and returns.
+reboot_dpu_bmc() {
+  local bmc_ip="$1" passfile
+  command -v sshpass >/dev/null 2>&1 || {
+    log "WARNING: DPU BMC ${bmc_ip}: sshpass not found; reboot the eBMC manually ('ssh root@${bmc_ip} reboot') if its Redfish stays down"
+    return 0
+  }
+  passfile="$(mktemp)"
+  chmod 600 "$passfile"
+  printf '%s\n' "$ZT_DPU_BMC_ROOT_PASSWORD" >"$passfile"
+  sshpass -f "$passfile" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ConnectTimeout=8 -o PubkeyAuthentication=no "root@${bmc_ip}" 'reboot' >/dev/null 2>&1 || true
+  log "DPU BMC ${bmc_ip}: eBMC reboot requested (out-of-band; Redfish answers again one to two minutes after it boots)"
+  rm -f "$passfile"
+  return 0
+}
+
 # Waits for each DPU BMC address read on stdin to answer Redfish. Used after
 # a chassis power event. Any HTTP answer counts (see dpu_bmc_probe).
-# Silently skipped if curl is unavailable.
+# Silently skipped if curl is unavailable. A cold-booted DPU BMC normally
+# serves Redfish within a couple of minutes (every clean boot measured
+# answered within seconds), so the WAIT_SHORT bound (180s by default) keeps
+# failures fast; raise WAIT_SHORT in .env for an unusually slow BMC. Before
+# the BMC even answers ping, though, the wait runs on WAIT_CHASSIS_BOOT
+# (600s by default): the DPU slot has no power until the chassis finishes
+# POST, and that is the host's boot budget, not the BMC's. When a
+# BMC answers ICMP but not Redfish, a hint is logged once (the two
+# explanations — a still-booting Redfish service and a hung one, which
+# recovers only via 'systemctl restart bmcweb' over SSH — need opposite
+# responses), and the timeout message names the state it observed.
 wait_dpu_bmcs_reachable() {
   local after="${1:-the chassis power event}"
-  local bmc_ip start cfg code
+  local bmc_ip start cfg code icmp=false icmp_hinted=0
   command -v curl >/dev/null 2>&1 || return 0
   dpu_bmc_curl_config
   cfg="$DPU_BMC_CURL_CONFIG"
-  log "Waiting up to ${WAIT_MEDIUM}s for each DPU BMC to answer after ${after}"
+  log "Waiting up to ${WAIT_SHORT}s for each DPU BMC to answer after ${after}"
   while IFS= read -r bmc_ip; do
     [[ -n "$bmc_ip" ]] || continue
     start=$SECONDS
+    icmp_hinted=0
     code="$(dpu_bmc_probe "$cfg" "$bmc_ip")"
     while [[ -z "$code" ]]; do
-      if ((SECONDS - start >= WAIT_MEDIUM)); then
-        die "DPU BMC ${bmc_ip} did not answer within ${WAIT_MEDIUM}s of ${after}"
+      if command -v ping >/dev/null 2>&1; then
+        ping -c 1 -W 3 "$bmc_ip" >/dev/null 2>&1 && icmp=true || icmp=false
+      fi
+      # Escalation ladder while ICMP answers but Redfish does not:
+      # 1. at 60s, restart bmcweb once (the common hung-daemon failure
+      #    mode handles in seconds-to-minutes), extending the deadline;
+      # 2. if that grace runs out, reboot the whole eBMC once (the wedge
+      #    can sit deeper than the web daemon; a BMC reboot is out-of-band
+      #    and safe), extending it again.
+      if [[ "$icmp" == true && "$icmp_hinted" == 0 && $((SECONDS - start)) -ge 60 ]]; then
+        log "DPU BMC ${bmc_ip} answers ping but not Redfish — restarting its bmcweb service (a hung eBMC Redfish daemon only recovers via a restart)"
+        restart_bmcweb "$bmc_ip"
+        icmp_hinted=1
+      elif [[ "$icmp" == true && "$icmp_hinted" == 1 && $((SECONDS - start)) -ge WAIT_SHORT ]]; then
+        log "DPU BMC ${bmc_ip} still answers ping but not Redfish after the bmcweb restart — rebooting the whole eBMC (out-of-band: host and NIC are unaffected)"
+        reboot_dpu_bmc "$bmc_ip"
+        icmp_hinted=2
+      fi
+      # Deadline: without ICMP the DPU BMC has no power yet, which runs on
+      # the host's boot budget, not the BMC's. A bare PowerCycle puts the
+      # chassis through a full cold POST; the DPU BMC is powered by PCIe
+      # slot aux power and answers nothing until POST brings the slot up,
+      # which on a slow server takes minutes. Only once ICMP answers does
+      # the WAIT_SHORT-based bmcweb/eBMC escalation ladder apply.
+      local deadline
+      if [[ "$icmp" == true ]]; then
+        deadline=$((WAIT_SHORT + icmp_hinted * 120))
+      else
+        deadline=${WAIT_CHASSIS_BOOT:-600}
+      fi
+      if ((SECONDS - start >= deadline)); then
+        if [[ "$icmp" != true ]]; then
+          die "DPU BMC ${bmc_ip} did not answer (or answer ping) within ${deadline}s of ${after}. The chassis may still be in POST, which powers the DPU slot late; raise WAIT_CHASSIS_BOOT in .env for a slow server, or check that the slot provides standby power while the chassis is on."
+        fi
+        case "$icmp_hinted" in
+          2)
+            die "DPU BMC ${bmc_ip} answers ping but did not answer Redfish even after a bmcweb restart and a full eBMC reboot. Investigate by hand ('ssh root@${bmc_ip}'; systemctl status bmcweb; journalctl -u bmcweb), then re-run 'make workers' and report the eBMC bug."
+            ;;
+          1)
+            die "DPU BMC ${bmc_ip} answers ping but did not answer Redfish after a bmcweb restart and the extended grace. Reboot the eBMC by hand ('ssh root@${bmc_ip} reboot') to check for errors, then re-run 'make workers' and report the eBMC bug."
+            ;;
+          *)
+            die "DPU BMC ${bmc_ip} answers ping but did not answer Redfish within ${WAIT_SHORT}s of ${after}. Restart it by hand ('ssh root@${bmc_ip} systemctl restart bmcweb'), then re-run 'make workers'."
+            ;;
+        esac
       fi
       sleep 10
       code="$(dpu_bmc_probe "$cfg" "$bmc_ip")"
@@ -1313,35 +1893,22 @@ power_cycle_zero_trust_chassis() {
   done
 }
 
-# Powers off one server chassis: a graceful ACPI shutdown first, then a hard
-# power off when the graceful shutdown does not complete.
-chassis_power_off() {
-  local host_index="$1" state
-  state="$(chassis_power_state "$host_index")"
-  if [[ "$state" == "Off" ]]; then
-    log "Server chassis $(host_bmc_label "$host_index") is already powered off"
-    return 0
-  fi
-  log "Requesting a graceful shutdown of server chassis $(host_bmc_label "$host_index")"
+# Power-cycles the given server chassis with a proven sequence: graceful
+# ACPI shutdown (ForceOff as backstop), a pause in Off so the DPU's NIC
+# loses power long enough to fully re-read its configuration, then power
+# back on. Redfish PowerCycle alone can be too brief for the DPU to reset.
+chassis_graceful_power_cycle() {
+  local host_index="$1"
   chassis_reset "$host_index" GracefulShutdown
-  if chassis_wait_state "$host_index" Off 120; then
-    return 0
+  if ! chassis_wait_state "$host_index" Off 120; then
+    chassis_reset "$host_index" ForceOff
+    chassis_wait_state "$host_index" Off 60 \
+      || die "Server chassis $(host_bmc_label "$host_index") did not power off"
   fi
-  log "Powering off server chassis $(host_bmc_label "$host_index")"
-  chassis_reset "$host_index" ForceOff
-  chassis_wait_state "$host_index" Off 60 \
-    || die "Server chassis $(host_bmc_label "$host_index") did not power off"
-}
-
-# Powers off every configured server chassis. Used when leaving Zero Trust:
-# the next power-on applies the restored host RShim and host privilege
-# settings written through the DPU BMCs.
-power_off_zero_trust_hosts() {
-  local host_index
-  log "Powering off ${WORKER_COUNT} server chassis"
-  for ((host_index = 1; host_index <= WORKER_COUNT; host_index++)); do
-    chassis_power_off "$host_index"
-  done
+  sleep 20
+  chassis_reset "$host_index" On
+  chassis_wait_state "$host_index" On "$WAIT_SHORT" \
+    || die "Server chassis $(host_bmc_label "$host_index") did not come back after the power cycle"
 }
 
 # Prints the DPU BMC addresses this install knows about, one per line: the
@@ -1370,6 +1937,20 @@ chassis_index_for_serial() {
     [[ "${!serial_var}" == "$serial" ]] || continue
     host_var="${serial_var%_SERIAL}_HOST"
     printf '%s' "${!host_var:-}"
+    return 0
+  done < <(list_dpu_serial_variables)
+  return 0
+}
+
+# Prints the DPU OS (oob_net0-style) address configured for the given DPU
+# serial (DPU<n>_OOB_IP), or nothing when it has no mapping.
+dpu_oob_ip_for_serial() {
+  local serial="$1" serial_var oob_var
+  while IFS= read -r serial_var; do
+    [[ -n "${!serial_var}" ]] || continue
+    [[ "${!serial_var}" == "$serial" ]] || continue
+    oob_var="${serial_var%_SERIAL}_OOB_IP"
+    printf '%s' "${!oob_var:-}"
     return 0
   done < <(list_dpu_serial_variables)
   return 0
@@ -1574,6 +2155,33 @@ check_dpu_nic_firmware() {
   fi
 }
 
+# check_dpu_bmc_firmware <label> <bmc_ip>
+# Reads the DPU BMC's own firmware version over Redfish and compares it
+# against the BFB_BMC_FW pin. Best effort like the trust mode check: skipped
+# with a warning when the version cannot be read. A mismatch warns loudly —
+# the install can proceed on older BMC firmware, but the Redfish OOB
+# privilege schema (HostPrivilegeConfig) that the mode-switch automation
+# relies on was introduced in BMC v26.01, and on older firmware the mode
+# switch needs the fragile ARM-side SSH fallback that requires the ZT-era
+# DPU OS image with MFT tools to still be installed.
+check_dpu_bmc_firmware() {
+  local label="$1" bmc_ip="$2" version
+  version="$(dpu_bmc_redfish_value "$bmc_ip" "redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware" Version || true)"
+  if [[ -z "$version" ]]; then
+    log "WARNING: the BMC firmware version of ${label} could not be read; skipping its version check"
+    return 0
+  fi
+  if [[ -z "${BFB_BMC_FW:-}" ]]; then
+    log "${label} runs BMC firmware ${version} (BFB_BMC_FW unset; skipping the version comparison)"
+    return 0
+  fi
+  if [[ "$version" == "$BFB_BMC_FW" ]]; then
+    log "${label} runs BMC firmware ${version}, matching BFB_BMC_FW"
+  else
+    log "WARNING: ${label} runs BMC firmware ${version}, but BFB_BMC_FW pins ${BFB_BMC_FW}. On BMC firmware older than v26.01 the Redfish HostPrivilegeConfig schema does not exist: mode switching falls back to the granular controls and the ARM-side SSH recovery, which requires the ZT-era DPU OS image with MFT tools to still be installed (the host-trusted flow's image has none). Update the BMC (extract bf3-bmc-fw.fwpkg from a DOCA fw-bundle and push it via UpdateService), or correct BFB_BMC_FW if the pin is stale."
+  fi
+}
+
 # Prints one dotted key's value from a JSON document on a DPU BMC, or
 # nothing when the document or key is unreadable.
 dpu_bmc_redfish_value() {
@@ -1595,6 +2203,35 @@ for part in sys.argv[1].split("."):
         sys.exit(1)
 print(d)
 ' "$key" 2>/dev/null
+}
+
+# Reads a Redfish key, retrying for up to WAIT_SHORT until it matches the
+# expected pattern: right after a chassis power-on or power cycle the
+# bmcweb restart in wait_dpu_bmcs_reachable can leave the OEM documents
+# unanswerable for another minute, and a single read mistakes that
+# settling window for a permanent trust state. Sets the variable named by
+# the fifth argument to the last value read and returns 1 when the budget
+# runs out; it returns the value through that variable (never stdout) so
+# the retry log lines stay out of any command substitution.
+dpu_bmc_read_key_with_retry() {
+  local bmc_ip="$1" path="$2" key="$3" pattern="$4" outvar="$5"
+  # The locals below avoid common value names on purpose: printf -v resolves
+  # the outvar name in this scope, and a local with the same name would
+  # shadow the caller's variable and silently drop the value.
+  local probe_value start=$SECONDS
+  while true; do
+    probe_value="$(dpu_bmc_redfish_value "$bmc_ip" "$path" "$key" || true)"
+    if [[ "$probe_value" =~ $pattern ]]; then
+      printf -v "$outvar" '%s' "$probe_value"
+      return 0
+    fi
+    if ((SECONDS - start >= WAIT_SHORT)); then
+      printf -v "$outvar" '%s' "${probe_value:-}"
+      return 1
+    fi
+    log "DPU BMC ${bmc_ip}: ${key} reads '${probe_value:-no answer}'; retrying while bmcweb settles after the power event (${WAIT_SHORT}s budget)"
+    sleep 10
+  done
 }
 
 # Prints the granular host privilege controls of a DPU BMC whose value
@@ -1633,6 +2270,37 @@ for key in keys:
         match.append(key)
 print(",".join(match) if match else "none")
 ' "$compare" "$container" "$keys" 2>/dev/null
+}
+
+# Prints "trusted" when the DPU BMC grants the host everything a
+# host-trusted install needs — host RShim Enabled plus, on the config
+# schema, PrivilegeMode Privileged, and on the external schema, every
+# granular control Enabled — or "restricted" when it carries Zero Trust's
+# host-isolating configuration. Prints nothing when the state cannot be
+# read. This reports only what the BMC was asked to enforce: whether the
+# DPU's NIC firmware actually enforces it is observable only from the host
+# (see dms_host_trust_level), after a real chassis power cycle applied it.
+dpu_bmc_host_trust_state() {
+  local bmc_ip="$1" schema="$2" state mode not_enabled
+  state="$(dpu_bmc_redfish_value "$bmc_ip" "$ZT_HOST_RSHIM_PATH" HostRshim || true)"
+  [[ "$state" == "Enabled" || "$state" == "Disabled" ]] || return 1
+  if [[ "$schema" == "config" ]]; then
+    mode="$(dpu_bmc_redfish_value "$bmc_ip" "$ZT_PRIVILEGE_CONFIG_PATH" PrivilegeMode || true)"
+    [[ -n "$mode" ]] || return 1
+    if [[ "$state" == "Enabled" && "$mode" == "Privileged" ]]; then
+      printf 'trusted'
+    else
+      printf 'restricted'
+    fi
+  else
+    not_enabled="$(dpu_bmc_host_privilege_controls "$bmc_ip" "$schema" force not_enabled || true)"
+    [[ -n "$not_enabled" ]] || return 1
+    if [[ "$state" == "Enabled" && "$not_enabled" == "none" ]]; then
+      printf 'trusted'
+    else
+      printf 'restricted'
+    fi
+  fi
 }
 
 # Sends a JSON body with METHOD to a DPU BMC path. Returns 1 (does not die)
@@ -1701,30 +2369,61 @@ print(json.dumps(values))
   esac
 }
 
-# Before a Zero Trust install, sets the granular DPU BMC host privilege
-# controls back to Default. DPF restricts the host with mlxprivhost during
-# Zero Trust provisioning, and a DPU BMC with one of the eight granular
-# controls Enabled rejects that restriction, so the DPU would stall in the
-# DPU Config phase. Controls stay Enabled only when no install ran after
-# restore_host_trusted_dpus set them, so this normally changes nothing.
-# Only chassis hosting a DPU whose controls are Enabled in force are
-# power-cycled, so a running Zero Trust host is never touched. Runs at the
-# end of the dpf phase, once DPUDevices exist (scanning mode discovers the
-# BMC addresses there).
+# Before a Zero Trust install, prepares every DPU BMC for host isolation.
+# Two layers, mirroring restore_host_trusted_dpus in the other direction:
+# 1. The granular host privilege controls are set back to Default: a DPU
+#    BMC with one of the eight controls Enabled rejects the host
+#    restriction DPF applies during Zero Trust provisioning, so the DPU
+#    would stall in the DPU Config phase.
+# 2. Host RShim is requested Disabled: DPF enables the DPU BMC's own RShim
+#    during Config FW Parameters, and RShim has exactly one owner — while
+#    host RShim is in force the BMC RShim cannot attach, and Zero Trust
+#    stalls with FWConfigured/BMCRShimWaitTimeout (hardware that last ran
+#    host-trusted carries HostRShim Enabled from its restore). Host RShim
+#    writes are pending-only: they apply at a chassis power cycle and the
+#    BMC cannot show whether one is pending, so the request is sent on
+#    every run until a cycle has applied it, exactly like the restore's
+#    writes.
+# Only chassis hosting a DPU whose privilege controls are Enabled in force
+# or whose HostRshim is not Disabled in force are power-cycled, so a
+# running Zero Trust host is never touched. Runs at the end of the dpf
+# phase, once DPUDevices exist (scanning mode discovers the BMC addresses
+# there).
 reset_zero_trust_privilege_controls() {
-  local bmc_ips bmc_ip schema in_force pending index start not_applied
-  local -a reset_ips=() verify_ips=() failed=()
+  local bmc_ips bmc_ip schema state in_force pending index start not_applied
+  local -a reset_ips=() verify_ips=() rshim_ips=() failed=()
   local -A cycle_set=() schema_for=()
   local cycle_all=false
 
   bmc_ips="$(list_zero_trust_dpu_bmc_ips)"
   if [[ -z "${bmc_ips//$'\n'/}" ]]; then
-    log "No DPU BMC addresses are known yet; skipping the host privilege control check"
+    log "No DPU BMC addresses are known yet; skipping the host privilege control and host RShim checks"
     return 0
   fi
 
   while IFS= read -r bmc_ip; do
     [[ -n "$bmc_ip" ]] || continue
+
+    # Host RShim: single-owner with the BMC RShim Zero Trust needs. The
+    # read retries: the bmcweb restart in the reachability wait can leave
+    # Redfish unanswerable for another minute after a power event.
+    dpu_bmc_read_key_with_retry "$bmc_ip" "$ZT_HOST_RSHIM_PATH" HostRshim '^(Enabled|Disabled)$' state || true
+    if [[ "$state" != "Enabled" && "$state" != "Disabled" ]]; then
+      die "DPU BMC ${bmc_ip}: HostRshim reads '${state:-no answer}'; no DPU BMC was changed"
+    fi
+    index="$(chassis_index_for_dpu_bmc_ip "$bmc_ip")"
+    if [[ "$state" == "Disabled" ]]; then
+      log "DPU BMC ${bmc_ip}: host RShim Disabled"
+    else
+      log "DPU BMC ${bmc_ip}: host RShim ${state}; requesting Disabled so the BMC RShim can engage"
+      rshim_ips+=("$bmc_ip")
+      if [[ -n "$index" ]]; then
+        cycle_set["$index"]=1
+      else
+        cycle_all=true
+      fi
+    fi
+
     if ! schema="$(dpu_bmc_privilege_schema "$bmc_ip")"; then
       die "DPU BMC ${bmc_ip}: host privilege controls are not readable; no DPU BMC was changed"
     fi
@@ -1746,7 +2445,6 @@ reset_zero_trust_privilege_controls() {
     reset_ips+=("$bmc_ip")
     if [[ "$in_force" != "none" ]]; then
       verify_ips+=("$bmc_ip")
-      index="$(chassis_index_for_dpu_bmc_ip "$bmc_ip")"
       if [[ -n "$index" ]]; then
         cycle_set["$index"]=1
       else
@@ -1755,11 +2453,18 @@ reset_zero_trust_privilege_controls() {
     fi
   done <<<"$bmc_ips"
 
-  if ((${#reset_ips[@]} == 0)); then
-    log "No DPU BMC has a granular host privilege control Enabled"
+  if ((${#reset_ips[@]} == 0 && ${#rshim_ips[@]} == 0)); then
+    log "Every DPU BMC already has Default privilege controls and Disabled host RShim"
     return 0
   fi
 
+  for bmc_ip in "${rshim_ips[@]}"; do
+    if ! dpu_bmc_redfish_write POST "https://${bmc_ip}/${ZT_HOST_RSHIM_SET_PATH}" '{"HostRshim":"Disabled"}'; then
+      failed+=("$bmc_ip")
+      continue
+    fi
+    log "DPU BMC ${bmc_ip}: host RShim Disabled requested (pending until the chassis power cycle)"
+  done
   for bmc_ip in "${reset_ips[@]}"; do
     if ! dpu_bmc_request_privilege_controls "$bmc_ip" "${schema_for[$bmc_ip]}" Default; then
       failed+=("$bmc_ip")
@@ -1780,11 +2485,11 @@ reset_zero_trust_privilege_controls() {
     log "DPU BMC ${bmc_ip}: granular host privilege controls Default requested"
   done
   if ((${#failed[@]} > 0)); then
-    die "Could not set the host privilege controls to Default on DPU BMC ${failed[*]}. Set every control to Default on each (see the 'Host privilege controls before a Zero Trust install' section in README.md), then power-cycle its chassis and re-run 'make reset-dpu-privilege-controls'."
+    die "Could not prepare the DPU BMCs ${failed[*]} for Zero Trust (host privilege controls Default / host RShim Disabled). Set each up by hand (see the 'Host privilege controls before a Zero Trust install' section in README.md), then power-cycle the chassis of each and re-run 'make reset-dpu-privilege-controls'."
   fi
 
-  if ((${#verify_ips[@]} == 0)); then
-    log "No host privilege control is Enabled in force; no power cycle is needed"
+  if ((${#verify_ips[@]} == 0 && ${#rshim_ips[@]} == 0)); then
+    log "No host privilege control is Enabled in force and no host RShim is Enabled; no power cycle is needed"
     return 0
   fi
 
@@ -1793,7 +2498,12 @@ reset_zero_trust_privilege_controls() {
   else
     power_cycle_zero_trust_chassis $(printf '%s\n' "${!cycle_set[@]}")
   fi
-  printf '%s\n' "${verify_ips[@]}" | wait_dpu_bmcs_reachable "the chassis power cycle"
+  # Wait for the BMC of every DPU this reset touched — privilege resets and
+  # host RShim requests alike: the cycle above just dropped their chassis,
+  # and the in-force checks below would race a still-booting BMC otherwise.
+  { printf '%s\n' "${verify_ips[@]}"
+    printf '%s\n' "${rshim_ips[@]}"
+  } | sort -u | wait_dpu_bmcs_reachable "the chassis power cycle"
 
   # Redfish can answer before the NIC record is current, so retry for 2 minutes.
   start=$SECONDS
@@ -1809,23 +2519,61 @@ reset_zero_trust_privilege_controls() {
     fi
     sleep 20
   done
-  log "Granular host privilege controls are Default in force on every power-cycled DPU BMC"
+  if ((${#verify_ips[@]} > 0)); then
+    log "Granular host privilege controls are Default in force on every power-cycled DPU BMC"
+  fi
+
+  start=$SECONDS
+  while true; do
+    problems=""
+    for bmc_ip in "${rshim_ips[@]}"; do
+      state="$(dpu_bmc_redfish_value "$bmc_ip" "$ZT_HOST_RSHIM_PATH" HostRshim || true)"
+      if [[ -z "$state" ]]; then
+        # The BMC was just power-cycled; Redfish can answer before its
+        # records are current, or not answer at all while it boots. Keep
+        # retrying rather than treating silence as a wrong value.
+        problems+="${bmc_ip} (no answer from its BMC),"
+      elif [[ "$state" != "Disabled" ]]; then
+        problems+="${bmc_ip} (HostRshim ${state}),"
+      fi
+    done
+    [[ -z "$problems" ]] && break
+    if ((SECONDS - start >= 300)); then
+      problems="${problems%,}"
+      problems="${problems//,/ and }"
+      die "Host RShim did not become Disabled in force after the power cycle: ${problems}. While it stays Enabled the BMC RShim cannot engage (RShim has a single owner) and the Zero Trust install stalls in Config FW Parameters; re-run 'make reset-dpu-privilege-controls'."
+    fi
+    sleep 20
+  done
+  if ((${#rshim_ips[@]} > 0)); then
+    log "Host RShim is Disabled in force on every power-cycled DPU BMC"
+  fi
 }
 
-# Turns host RShim and host privilege back on through every known DPU BMC,
-# undoing the hardware changes a Zero Trust install made. Zero Trust disables
-# host RShim through the DPU BMC and restricts the host with mlxprivhost; a
-# host-trusted install needs the DPU OS installed from the host over RShim
-# with the host unrestricted, so both must be turned back on before
-# re-running a host-trusted install. Both changes apply at the next chassis
-# power cycle; until then HostRshim keeps its old value, and
-# HostPrivilegeConfig can read Privileged while the host is still
-# restricted. So unless every BMC already has both in force, the writes are
-# sent every time. The DPU BMCs are down while their chassis is off, so each
-# chassis is powered on first and, after the writes, off again; the workers
-# phase (BareMetalHost) powers it back on.
+# Turns host access back on after a Zero Trust install, undoing both layers
+# of its hardware changes. Zero Trust disables host RShim through the DPU
+# BMC and restricts the host with mlxprivhost; a host-trusted install needs
+# the DPU OS installed from the host over RShim with the host unrestricted.
+# The two layers need different treatment:
+# - The BMC layer (host RShim + host privilege controls) is rewritten over
+#   Redfish and applied by a chassis power cycle.
+# - The mlxprivhost restriction is latched by the DPU's ARM CPU and survives
+#   every BMC setting and power cycle. It is cleared by running
+#   'mlxprivhost ... p' on the DPU OS itself, which this function attempts
+#   over SSH (core@DPU<n>_OOB_IP with the cluster SSH_KEY) while the Zero
+#   Trust-era DPU OS — which ships the MFT tools and the cluster key via its
+#   ignition — is still installed: the workers phase reimages the DPU right
+#   after this, and the replacement image carries no MFT tools.
+# Unless every BMC already grants host access and every reachable DPU OS
+# already reads PRIVILEGED, the chassis is power-cycled at the end
+# (graceful shutdown with a pause in Off) and each DPU BMC is re-read to
+# confirm its configuration survived. The chassis ends powered on; the
+# workers phase (BareMetalHost) provisions from there and verifies the
+# enforced state (see ensure_dpus_host_unrestricted).
 restore_host_trusted_dpus() {
   local bmc_ips bmc_ip schema state mode not_enabled trusted=true
+  local serial_var serial oob_ip unrestrict serial_with_oob=false
+  local arm_cleared_any=false
   local -a failed=()
 
   bmc_ips="$(list_zero_trust_dpu_bmc_ips)"
@@ -1849,7 +2597,7 @@ restore_host_trusted_dpus() {
     fi
     [[ -n "$schema" ]] || die "DPU BMC ${bmc_ip}: firmware exposes no host privilege controls; turn host RShim back on manually with POST '{\"HostRshim\":\"Enabled\"}' to https://${bmc_ip}/${ZT_HOST_RSHIM_SET_PATH}"
     schema_for["$bmc_ip"]="$schema"
-    state="$(dpu_bmc_redfish_value "$bmc_ip" "$ZT_HOST_RSHIM_PATH" HostRshim || true)"
+    dpu_bmc_read_key_with_retry "$bmc_ip" "$ZT_HOST_RSHIM_PATH" HostRshim '^(Enabled|Disabled)$' state || true
     if [[ "$state" != "Enabled" && "$state" != "Disabled" ]]; then
       die "DPU BMC ${bmc_ip}: HostRshim reads '${state:-no answer}'; no DPU BMC was changed"
     fi
@@ -1869,38 +2617,190 @@ restore_host_trusted_dpus() {
       [[ "$state" == "Enabled" && "$not_enabled" == "none" ]] || trusted=false
     fi
   done <<<"$bmc_ips"
-  if [[ "$trusted" == true ]]; then
+
+  # The BMC documents only reflect what was requested. The enforced Zero
+  # Trust host restriction is latched by the DPU's ARM CPU with mlxprivhost
+  # and survives every BMC setting and power cycle; clearing it requires
+  # 'mlxprivhost ... p' on the DPU OS itself, run here over SSH while the
+  # Zero Trust-era DPU OS (which ships the MFT tools and the cluster SSH
+  # key via its ignition) is still installed — the workers phase below
+  # reimages the DPU, and the replacement image carries no MFT tools. Only
+  # possible when DPU<n>_OOB_IP addresses the DPU OS in .env; otherwise the
+  # workers phase detects the leftover restriction after the reimage and
+  # explains the manual procedure.
+  serial_with_oob=false
+  while IFS= read -r serial_var; do
+    serial="${!serial_var:-}"
+    [[ -n "$serial" ]] || continue
+    oob_ip="$(dpu_oob_ip_for_serial "$serial")"
+    [[ -n "$oob_ip" ]] || continue
+    serial_with_oob=true
+    # The chassis was just powered on above, and only the DPU BMC was
+    # awaited; the DPU OS boots minutes after it. The un-restrict needs the
+    # OS's sshd (and, on ZT-era images, its MFT tools), so wait for it
+    # before declaring the ARM-side restriction un-clearable.
+    if ! dpu_wait_dpu_os_ssh "$oob_ip" 300; then
+      log "WARNING: DPU ${serial}: the DPU OS at ${oob_ip} did not answer SSH within 300s (still booting, or the installed DPU OS image configures no OOB interface — the host-trusted flow's image does not). The workers phase re-checks the enforced level on its own and recovers if needed"
+      continue
+    fi
+    unrestrict="$(dpu_unrestrict_via_ssh "$oob_ip" || true)"
+    case "$unrestrict" in
+      cleared)
+        log "DPU ${serial}: ARM-side host restriction was RESTRICTED, now PRIVILEGED"
+        arm_cleared_any=true
+        ;;
+      privileged)
+        log "DPU ${serial}: ARM-side host restriction already PRIVILEGED"
+        ;;
+      *)
+        log "WARNING: DPU ${serial}: could not clear the ARM-side host restriction over SSH to ${oob_ip}; the workers phase retries clearance on its own discovery"
+        ;;
+    esac
+  done < <(list_dpu_serial_variables)
+  if [[ "$serial_with_oob" == false ]]; then
+    log "No DPU<n>_OOB_IP is configured; skipping the ARM-side host restriction check (set it in .env to automate clearing the Zero Trust mlxprivhost restriction)"
+  fi
+
+  if [[ "$trusted" == true && "$arm_cleared_any" == false ]]; then
     log "Every DPU BMC already has host RShim Enabled and host privilege fully granted in force; nothing to restore"
     return 0
   fi
 
-  while IFS= read -r bmc_ip; do
-    [[ -n "$bmc_ip" ]] || continue
-    if ! dpu_bmc_redfish_write POST "https://${bmc_ip}/${ZT_HOST_RSHIM_SET_PATH}" '{"HostRshim":"Enabled"}'; then
-      failed+=("$bmc_ip")
-      continue
-    fi
-    if ! dpu_bmc_request_privilege_controls "$bmc_ip" "${schema_for[$bmc_ip]}" Enabled; then
-      failed+=("$bmc_ip")
-      continue
-    fi
-    if [[ "${schema_for[$bmc_ip]}" == "config" ]]; then
-      mode="$(dpu_bmc_redfish_value "$bmc_ip" "${ZT_PRIVILEGE_CONFIG_PATH}/Settings" PrivilegeMode || true)"
-      if [[ "$mode" != "Privileged" ]]; then
-        log "WARNING: DPU BMC ${bmc_ip}: host privilege Settings reads '${mode:-no answer}' after the PATCH"
+  if [[ "$trusted" != true ]]; then
+    while IFS= read -r bmc_ip; do
+      [[ -n "$bmc_ip" ]] || continue
+      if ! dpu_bmc_redfish_write POST "https://${bmc_ip}/${ZT_HOST_RSHIM_SET_PATH}" '{"HostRshim":"Enabled"}'; then
         failed+=("$bmc_ip")
         continue
       fi
+      if ! dpu_bmc_request_privilege_controls "$bmc_ip" "${schema_for[$bmc_ip]}" Enabled; then
+        failed+=("$bmc_ip")
+        continue
+      fi
+      if [[ "${schema_for[$bmc_ip]}" == "config" ]]; then
+        mode="$(dpu_bmc_redfish_value "$bmc_ip" "${ZT_PRIVILEGE_CONFIG_PATH}/Settings" PrivilegeMode || true)"
+        if [[ "$mode" != "Privileged" ]]; then
+          log "WARNING: DPU BMC ${bmc_ip}: host privilege Settings reads '${mode:-no answer}' after the PATCH"
+          failed+=("$bmc_ip")
+          continue
+        fi
+      fi
+      log "DPU BMC ${bmc_ip}: host RShim Enabled and host privilege requested"
+    done <<<"$bmc_ips"
+    if ((${#failed[@]} > 0)); then
+      die "Could not request host RShim and host privilege on DPU BMC ${failed[*]}. Make both changes on each listed DPU BMC while its chassis is on (POST '{\"HostRshim\":\"Enabled\"}' to https://<dpu-bmc>/${ZT_HOST_RSHIM_SET_PATH} and grant every host privilege control; see the 'Returning to host-trusted after Zero Trust' section in README.md), then re-run 'make workers'."
     fi
-    log "DPU BMC ${bmc_ip}: host RShim Enabled and host privilege requested"
-  done <<<"$bmc_ips"
-  if ((${#failed[@]} > 0)); then
-    die "Could not request host RShim and host privilege on DPU BMC ${failed[*]}. Make both changes on each listed DPU BMC while its chassis is on (POST '{\"HostRshim\":\"Enabled\"}' to https://<dpu-bmc>/${ZT_HOST_RSHIM_SET_PATH} and grant every host privilege control; see the 'Returning to host-trusted after Zero Trust' section in README.md), then power off every chassis and re-run."
   fi
 
-  power_off_zero_trust_hosts
-  log "Host RShim and host privilege restore requested. Every chassis was powered off so the"
-  log "next power-on applies both; the workers phase (BareMetalHost) powers them back on."
+  # Power cycle so the requested BMC settings and the cleared ARM-side
+  # restriction both take effect: the restore state stays latched until
+  # the DPU actually loses power. A graceful shutdown with a pause in Off
+  # (chassis_graceful_power_cycle) is used because a bare Redfish
+  # PowerCycle can be too brief for the DPU to fully reset. Without this,
+  # DPF stalls in Initialize Interface (flint MFE_NO_FLASH_DETECTED); the
+  # workers phase (see ensure_dpus_host_unrestricted) verifies the enforced
+  # state and fails fast if the cycle did not clear it.
+  local host_index trust trust_start
+  log "Power-cycling ${WORKER_COUNT} server chassis so the restored host access takes effect"
+  for ((host_index = 1; host_index <= WORKER_COUNT; host_index++)); do
+    chassis_graceful_power_cycle "$host_index"
+  done
+  printf '%s\n' "$bmc_ips" | wait_dpu_bmcs_reachable "power-cycling the chassis"
+
+  while IFS= read -r bmc_ip; do
+    [[ -n "$bmc_ip" ]] || continue
+    # The trust-state read retries: the bmcweb restart inside the
+    # reachability wait can leave the privilege document unanswerable briefly,
+    # which a single read mistakes for an unapplied restore.
+    trust_start=$SECONDS
+    trust=""
+    while true; do
+      trust="$(dpu_bmc_host_trust_state "$bmc_ip" "${schema_for[$bmc_ip]}" || true)"
+      [[ "$trust" == "trusted" ]] && break
+      if ((SECONDS - trust_start >= WAIT_SHORT)); then
+        die "DPU BMC ${bmc_ip}: host privilege still reads ${trust:-unreadable} ${WAIT_SHORT}s after the power cycle. Grant host RShim and every host privilege control on it again (see the 'Returning to host-trusted after Zero Trust' section in README.md), then re-run 'make workers'."
+      fi
+      log "DPU BMC ${bmc_ip}: host privilege reads '${trust:-unreadable}'; retrying while bmcweb settles after the power cycle (${WAIT_SHORT}s budget)"
+      sleep 10
+    done
+    log "DPU BMC ${bmc_ip}: host RShim Enabled and host privilege granted, applied by the power cycle"
+  done <<<"$bmc_ips"
+  # No guard priming here: this cycle applied the BMC layer only. The
+  # workers loop's recovery (SSH un-restrict + its own cycle) stays
+  # available for a DPU whose ARM-side restriction could not be cleared
+  # above, which is the one case that still needs it.
+}
+
+# Preflight comparison of every known DPU BMC's host trust configuration
+# against DPF_DEPLOYMENT_MODE. The BMC documents show only what was
+# requested — Zero Trust writes the host-isolating configuration there,
+# restore_host_trusted_dpus grants host access — and each phase script
+# reconciles its own mode ('make dpf' resets the controls in zero-trust,
+# 'make workers' restores them in host-trusted, both followed by a chassis
+# power cycle that applies them). This check front-loads the obvious
+# mismatch: hardware whose DPU BMC still carries the other mode's
+# configuration is reported before anything is installed, instead of
+# surfacing an hour later as a stall in DPF's Initialize Interface phase.
+# Best effort, like check_dpu_hardware_bmc: read failures never abort (a
+# fresh host-trusted install has its chassis powered off at preflight, so
+# the DPU BMCs legitimately may not answer yet), and unknown BMCs are
+# skipped. The enforced state on the host is verified separately by the
+# workers phase (ensure_dpus_host_unrestricted).
+check_dpu_host_trust_mode() {
+  local bmc_ips bmc_ip schema trust probe_code checked=0 warned=false
+  command -v oc >/dev/null 2>&1 || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  [[ -n "${ZT_DPU_BMC_ROOT_PASSWORD:-}" ]] || return 0
+  bmc_ips="$(list_zero_trust_dpu_bmc_ips)"
+  if [[ -z "${bmc_ips//$'\n'/}" ]]; then
+    log "No DPU BMC addresses are known yet; skipping the DPU host trust mode check"
+    return 0
+  fi
+  while IFS= read -r bmc_ip; do
+    [[ -n "$bmc_ip" ]] || continue
+    # Reachable and unreadable are different situations: the chassis is
+    # usually powered off at preflight (its DPU BMC is dark, and the dpf /
+    # workers phases power it on and reconcile the trust state), while a
+    # BMC that answers but exposes no readable privilege documents is a
+    # firmware oddity worth its own words.
+    probe_code="$(bmc_redfish_code "$(dpu_bmc_redfish GET "https://${bmc_ip}/redfish/v1/Systems/Bluefield")")"
+    if [[ -z "$probe_code" || "$probe_code" == "000" ]]; then
+      log "DPU BMC ${bmc_ip} did not answer (its chassis may be powered off; the install powers it on and reconciles the trust state); skipping its mode check"
+      continue
+    fi
+    checked=$((checked + 1))
+    check_dpu_bmc_firmware "DPU BMC ${bmc_ip}" "$bmc_ip"
+    schema="$(dpu_bmc_privilege_schema "$bmc_ip" || true)"
+    if [[ -z "$schema" ]]; then
+      log "WARNING: DPU BMC ${bmc_ip} answered but exposed no readable host privilege controls; skipping its mode check"
+      continue
+    fi
+    trust="$(dpu_bmc_host_trust_state "$bmc_ip" "$schema" || true)"
+    if [[ -z "$trust" ]]; then
+      log "DPU BMC ${bmc_ip} did not answer (its chassis may be powered off); skipping its mode check"
+      continue
+    fi
+    if is_zero_trust; then
+      if [[ "$trust" == "trusted" ]]; then
+        log "WARNING: DPU BMC ${bmc_ip} still grants host RShim/host privilege (hardware last ran host-trusted). 'make dpf' resets the privilege controls to Default, disables host RShim (RShim has a single owner: while the host owns it, the BMC RShim Zero Trust needs cannot engage) and power-cycles its chassis to apply both, then Zero Trust restricts the host again during provisioning."
+        warned=true
+      fi
+    else
+      if [[ "$trust" == "restricted" ]]; then
+        log "WARNING: DPU BMC ${bmc_ip} still carries Zero Trust's host restriction (hardware last ran Zero Trust). 'make workers' restores host RShim and host privilege, clears the ARM-latched mlxprivhost restriction over SSH, and power-cycles its chassis before provisioning; a DPU that somehow stays restricted is recovered the same way mid-provisioning (HT_AUTO_POWER_CYCLE)."
+        warned=true
+      fi
+    fi
+  done <<<"$bmc_ips"
+  if [[ "$warned" != true ]]; then
+    if ((checked > 0)); then
+      log "Every reachable DPU BMC matches DPF_DEPLOYMENT_MODE=${DPF_DEPLOYMENT_MODE}"
+    else
+      log "No DPU BMC answered; there was nothing to compare against DPF_DEPLOYMENT_MODE"
+    fi
+  fi
+  return 0
 }
 
 # Names of DPUNodes currently annotated
@@ -1986,6 +2886,46 @@ wait_for_named() {
       die "Timed out waiting for ${kind}/${name} in dpf-operator-system"
     fi
     sleep 10
+  done
+}
+
+# The BFB spec (url, versions) is immutable: applying a changed pin fails
+# with "Value is immutable". Delete the stale resource first so oc apply
+# recreates it with the new pin; the operator re-downloads the BFB and
+# re-provisions DPUs against it. Run before every bfb.yaml apply.
+recreate_immutable_bfb() {
+  local url atf bsp doca uefi
+  url="$(oc get bfb bf-bundle -n dpf-operator-system -o jsonpath='{.spec.url}' 2>/dev/null)" || true
+  [[ -n "$url" ]] || return 0
+  if [[ "$url" == "${BFB_URL:-}" ]]; then
+    atf="$(oc get bfb bf-bundle -n dpf-operator-system -o jsonpath='{.spec.versions.atf}' 2>/dev/null)"
+    bsp="$(oc get bfb bf-bundle -n dpf-operator-system -o jsonpath='{.spec.versions.bsp}' 2>/dev/null)"
+    doca="$(oc get bfb bf-bundle -n dpf-operator-system -o jsonpath='{.spec.versions.doca}' 2>/dev/null)"
+    uefi="$(oc get bfb bf-bundle -n dpf-operator-system -o jsonpath='{.spec.versions.uefi}' 2>/dev/null)"
+    if [[ "$atf" == "${BFB_ATF:-}" && "$bsp" == "${BFB_BSP:-}" && "$doca" == "${BFB_DOCA:-}" && "$uefi" == "${BFB_UEFI:-}" ]]; then
+      return 0
+    fi
+  fi
+  log "The pinned BFB changed (stored ${url}, pin ${BFB_URL:-}); deleting the immutable BFB resource so it is recreated"
+  # --wait=false: oc delete otherwise blocks until the operator releases
+  # its finalizer, which it does not do while a DPU still references the
+  # BFB (it can sit in DPU Cluster Config indefinitely).
+  oc delete bfb bf-bundle -n dpf-operator-system --wait=false
+  local bfb_deadline=$((SECONDS + ${WAIT_SHORT:-60}))
+  while oc get bfb bf-bundle -n dpf-operator-system >/dev/null 2>&1; do
+    if ((SECONDS >= bfb_deadline)); then
+      log "The old BFB resource is stuck on the operator's finalizer; removing the finalizer so the recreation can proceed"
+      oc -n dpf-operator-system patch bfb bf-bundle -p '{"metadata":{"finalizers":[]}}' --type=merge
+      local force_deadline=$((SECONDS + ${WAIT_SHORT:-60}))
+      while oc get bfb bf-bundle -n dpf-operator-system >/dev/null 2>&1; do
+        if ((SECONDS >= force_deadline)); then
+          die "The old BFB resource refuses to delete even without finalizers"
+        fi
+        sleep 5
+      done
+      break
+    fi
+    sleep 5
   done
 }
 
@@ -2220,15 +3160,43 @@ artifact_check_failed() {
   log "FAIL: $1"
 }
 
+# Transport-level error texts (oc image info, helm, and curl wrap Go's
+# net/http): registry/CDN/TLS blips are transient, and preflight runs while
+# the network — often a laptop docking or a VPN settling — may not be fully
+# up. Such errors are retried (see artifact_retry_warning) so a blip cannot
+# masquerade as a broken pin; definitive answers (manifest unknown,
+# unauthorized) fail immediately, as before.
+ARTIFACT_TRANSIENT_RE='TLS handshake timeout|i/o timeout|connection refused|connection reset|no route to host|network is unreachable|context deadline exceeded|request canceled|Client\.Timeout|dial tcp|proxyconnect|unexpected EOF'
+
+# Logs one transport-error retry and pauses briefly, giving a settling
+# network a chance to recover before preflight fails.
+artifact_retry_warning() {
+  local kind="$1" label="$2" what="$3" err="$4" attempt="$5"
+  log "WARNING: ${label}: reading ${kind} ${what} failed with a network error (${attempt}/2): $(head -n1 <<<"$err")"
+  sleep 5
+}
+
 # check_oci_chart <label> <chart-url> <version>
 check_oci_chart() {
-  local label="$1" chart_url="$2" version="$3" out
+  local label="$1" chart_url="$2" version="$3" out attempt
   local -a regcfg=()
   [[ -n "${OPENSHIFT_PULL_SECRET:-}" ]] \
     && regcfg=(--registry-config "$OPENSHIFT_PULL_SECRET")
-  if ! out="$(helm show chart "$chart_url" --version "$version" "${regcfg[@]}" 2>&1)"; then
-    artifact_check_failed "${label}: OCI chart ${chart_url} version ${version} does not resolve"
-  fi
+  for attempt in 1 2 3; do
+    if out="$(helm show chart "$chart_url" --version "$version" "${regcfg[@]}" 2>&1)"; then
+      return 0
+    fi
+    if [[ "$out" =~ $ARTIFACT_TRANSIENT_RE ]] && ((attempt < 3)); then
+      artifact_retry_warning chart "$label" "${chart_url}:${version}" "$out" "$attempt"
+      continue
+    fi
+    if [[ "$out" =~ $ARTIFACT_TRANSIENT_RE ]]; then
+      artifact_check_failed "${label}: OCI chart ${chart_url} version ${version} could not be read after 3 attempts (network: $(head -n1 <<<"$out")). Check connectivity and re-run"
+    else
+      artifact_check_failed "${label}: OCI chart ${chart_url} version ${version} does not resolve"
+    fi
+    return 0
+  done
 }
 
 # check_repo_chart <label> <repo-alias> <repo-url> <chart> <version>
@@ -2236,18 +3204,42 @@ check_oci_chart() {
 # with --force-update) so the local helm configuration stays consistent
 # between preflight and install.
 check_repo_chart() {
-  local label="$1" repo_alias="$2" repo_url="$3" chart="$4" version="$5" out
+  local label="$1" repo_alias="$2" repo_url="$3" chart="$4" version="$5" out attempt
   if [[ "$repo_url" == oci://* ]]; then
     # OCI repositories have no index to add; query the chart reference directly.
-    if ! out="$(helm show chart "${repo_url}/${chart}" --version "$version" 2>&1)"; then
+    for attempt in 1 2 3; do
+      if out="$(helm show chart "${repo_url}/${chart}" --version "$version" 2>&1)"; then
+        return 0
+      fi
+      if [[ "$out" =~ $ARTIFACT_TRANSIENT_RE ]] && ((attempt < 3)); then
+        artifact_retry_warning chart "$label" "${repo_url}/${chart}:${version}" "$out" "$attempt"
+        continue
+      fi
+      if [[ "$out" =~ $ARTIFACT_TRANSIENT_RE ]]; then
+        artifact_check_failed "${label}: chart ${chart} version ${version} could not be read from ${repo_url} after 3 attempts (network: $(head -n1 <<<"$out")). Check connectivity and re-run"
+      else
+        artifact_check_failed "${label}: chart ${chart} version ${version} not found in ${repo_url}"
+      fi
+      return 0
+    done
+    return 0
+  fi
+  for attempt in 1 2 3; do
+    helm repo add --force-update "$repo_alias" "$repo_url" >/dev/null 2>&1
+    if out="$(helm show chart "${repo_alias}/${chart}" --version "$version" 2>&1)"; then
+      return 0
+    fi
+    if [[ "$out" =~ $ARTIFACT_TRANSIENT_RE ]] && ((attempt < 3)); then
+      artifact_retry_warning chart "$label" "${repo_alias}/${chart}:${version}" "$out" "$attempt"
+      continue
+    fi
+    if [[ "$out" =~ $ARTIFACT_TRANSIENT_RE ]]; then
+      artifact_check_failed "${label}: chart ${chart} version ${version} could not be read from ${repo_url} after 3 attempts (network: $(head -n1 <<<"$out")). Check connectivity and re-run"
+    else
       artifact_check_failed "${label}: chart ${chart} version ${version} not found in ${repo_url}"
     fi
     return 0
-  fi
-  helm repo add --force-update "$repo_alias" "$repo_url" >/dev/null 2>&1
-  if ! out="$(helm show chart "${repo_alias}/${chart}" --version "$version" 2>&1)"; then
-    artifact_check_failed "${label}: chart ${chart} version ${version} not found in ${repo_url}"
-  fi
+  done
 }
 
 # check_image_tag <label> <image-reference>
@@ -2255,41 +3247,92 @@ check_repo_chart() {
 # even though the tag resolved, so that error counts as success. Every image
 # pinned in .env is anonymously readable; a private image fails with
 # "unauthorized", which is also worth knowing before the install starts.
+# Transport-level errors are retried three times before the image is
+# declared unreadable, and reported as network failures, not as a bad pin.
 check_image_tag() {
-  local label="$1" ref="$2" err
-  if ! err="$(oc image info "$ref" 2>&1 >/dev/null)"; then
+  local label="$1" ref="$2" err attempt
+  for attempt in 1 2 3; do
+    if err="$(oc image info "$ref" 2>&1 >/dev/null)"; then
+      return 0
+    fi
     [[ "$err" == *"is a manifest list"* ]] && return 0
-    artifact_check_failed "${label}: image ${ref} does not resolve ($(head -n1 <<<"$err"))"
-  fi
+    if [[ "$err" =~ $ARTIFACT_TRANSIENT_RE ]] && ((attempt < 3)); then
+      artifact_retry_warning image "$label" "$ref" "$err" "$attempt"
+      continue
+    fi
+    if [[ "$err" =~ $ARTIFACT_TRANSIENT_RE ]]; then
+      artifact_check_failed "${label}: image ${ref} could not be read after 3 attempts (network: $(head -n1 <<<"$err")). Check connectivity and re-run"
+    else
+      artifact_check_failed "${label}: image ${ref} does not resolve ($(head -n1 <<<"$err"))"
+    fi
+    return 0
+  done
 }
 
 # check_url <label> <url>
 # HEAD with redirect following; falls back to a 1-byte ranged GET for servers
 # that reject HEAD with 405. Best-effort without curl, like the BMC checks.
+# No answer at all (HTTP 000) is a transport failure and is retried before
+# the URL is declared unreachable.
 check_url() {
-  local label="$1" url="$2" code
+  local label="$1" url="$2" code attempt
   command -v curl >/dev/null 2>&1 \
     || { log "WARNING: curl not found; skipping the ${label} URL check"; return 0; }
-  code="$(curl -sIL -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 30 "$url" || true)"
-  if [[ "$code" == "405" ]]; then
-    code="$(curl -sL -r 0-0 -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 60 "$url" || true)"
-  fi
-  [[ "$code" =~ ^2 ]] || artifact_check_failed "${label}: ${url} is not reachable (HTTP ${code})"
+  for attempt in 1 2 3; do
+    code="$(curl -sIL -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 30 "$url" || true)"
+    if [[ "$code" == "405" ]]; then
+      code="$(curl -sL -r 0-0 -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 60 "$url" || true)"
+    fi
+    [[ "$code" =~ ^2 ]] && return 0
+    if [[ "$code" == "000" || -z "$code" ]] && ((attempt < 3)); then
+      artifact_retry_warning URL "$label" "$url" "no answer from ${url}" "$attempt"
+      continue
+    fi
+    artifact_check_failed "${label}: ${url} is not reachable (HTTP ${code})"
+    return 0
+  done
 }
 
+# Shared wait budget for unreadable-catalog reads: the first strict
+# check_olm_csv call that cannot read a PackageManifest waits up to
+# WAIT_SHORT for the catalog to come up; the other operator pins share the
+# same window, so a total catalog outage costs one wait instead of one wait
+# per pin followed by a long apparent hang.
+OLM_CATALOG_WAIT_DEADLINE=""
+
 # check_olm_csv <label> <package> <channel> <csv>
-# The CSV pin is a startingCSV, which may be older than the channel's current
-# CSV, so every entry in the channel is searched. Best-effort: on a cluster
-# whose catalog is still syncing, warn instead of failing.
+# The CSV pin is a startingCSV, which may be older than the channel's
+# current CSV, so every entry in the channel is searched. When the catalog
+# cannot be read at all, PREFLIGHT_STRICT_ARTIFACTS (default true) waits up
+# to WAIT_SHORT for the catalog and then fails the preflight: an unreadable
+# catalog (OLM packageserver down, or a control plane still recovering from
+# a reboot) also means subscriptions cannot resolve into InstallPlans, so
+# the install would time out in the platform phase anyway. Set it to false
+# for the old best-effort behavior (warn and skip).
 check_olm_csv() {
   local label="$1" package="$2" channel="$3" csv="$4" entries
-  if ! entries="$(oc get packagemanifest "$package" \
-      -o jsonpath="{.status.channels[?(@.name==\"${channel}\")].entries[*].name}" 2>/dev/null)"; then
-    log "WARNING: ${label}: PackageManifest ${package} is not readable yet (catalog still syncing?); skipping the ${csv} check"
+  while true; do
+    if entries="$(oc get packagemanifest "$package" \
+        -o jsonpath="{.status.channels[?(@.name==\"${channel}\")].entries[*].name}" 2>/dev/null)"; then
+      [[ " ${entries} " == *" ${csv} "* ]] \
+        || artifact_check_failed "${label}: CSV ${csv} not found in channel ${channel} of PackageManifest ${package}"
+      return 0
+    fi
+    if [[ "${PREFLIGHT_STRICT_ARTIFACTS:-true}" != true ]]; then
+      log "WARNING: ${label}: PackageManifest ${package} is not readable yet (catalog still syncing?); skipping the ${csv} check"
+      return 0
+    fi
+    if [[ -z "$OLM_CATALOG_WAIT_DEADLINE" ]]; then
+      OLM_CATALOG_WAIT_DEADLINE=$((SECONDS + WAIT_SHORT))
+      log "OLM catalog not readable yet; waiting up to ${WAIT_SHORT}s for it (PREFLIGHT_STRICT_ARTIFACTS)"
+    fi
+    if ((SECONDS < OLM_CATALOG_WAIT_DEADLINE)); then
+      sleep 15
+      continue
+    fi
+    artifact_check_failed "${label}: PackageManifest ${package} is not readable (OLM catalog unavailable after ${WAIT_SHORT}s). An unreadable catalog also means subscriptions cannot resolve into InstallPlans; check 'oc get apiservice v1.packages.operators.coreos.com' and the marketplace operators, then re-run — or set PREFLIGHT_STRICT_ARTIFACTS=false to skip this check"
     return 0
-  fi
-  [[ " ${entries} " == *" ${csv} "* ]] \
-    || artifact_check_failed "${label}: CSV ${csv} not found in channel ${channel} of PackageManifest ${package}"
+  done
 }
 
 check_pinned_artifacts() {
@@ -2301,7 +3344,11 @@ check_pinned_artifacts() {
   if [[ -n "${HBN_HELM_REPO_URL:-}" && -n "${HBN_HELM_CHART_VERSION:-}" ]]; then
     check_repo_chart "HBN chart" hbn-repository "$HBN_HELM_REPO_URL" doca-hbn "$HBN_HELM_CHART_VERSION"
   fi
-  check_oci_chart "DPU worker config" "$DPU_WORKER_CONFIG_CHART" "$DPU_WORKER_CONFIG_VERSION"
+  if ! is_zero_trust; then
+    # The dpu-worker-config chart is installed by the platform phase, which
+    # skips it in zero-trust mode: no host joins the management cluster.
+    check_oci_chart "DPU worker config" "$DPU_WORKER_CONFIG_CHART" "$DPU_WORKER_CONFIG_VERSION"
+  fi
   check_oci_chart "Maintenance operator" "$MAINTENANCE_OPERATOR_CHART" "$MAINTENANCE_OPERATOR_VERSION"
   check_oci_chart "DPF HCP provisioner chart" "$DPF_HCP_PROVISIONER_CHART" "$DPF_HCP_PROVISIONER_VERSION"
   [[ -n "${GRAFANA_OPERATOR_CHART:-}" ]] \
@@ -2334,6 +3381,8 @@ check_pinned_artifacts() {
 
   # OLM operators.
   check_olm_csv "GitOps operator" openshift-gitops-operator "$GITOPS_OPERATOR_CHANNEL" "$GITOPS_OPERATOR_CSV"
+  check_olm_csv "cert-manager operator" openshift-cert-manager-operator stable-v1 "$CERT_MANAGER_OPERATOR_CSV"
+  check_olm_csv "MetalLB operator" metallb-operator stable "$METALLB_OPERATOR_CSV"
 
   if ((${#ARTIFACT_FAILURES[@]} > 0)); then
     printf '  - %s\n' "${ARTIFACT_FAILURES[@]}"

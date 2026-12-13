@@ -13,7 +13,10 @@ show() {
 }
 
 show "Nodes" oc get nodes
-show "MachineConfigPool worker-dpu" oc get mcp worker-dpu
+# Absent in zero-trust installs: the platform phase skips dpu-worker-config.
+if oc get mcp worker-dpu >/dev/null 2>&1; then
+  show "MachineConfigPool worker-dpu" oc get mcp worker-dpu
+fi
 show "DPF operator pods" oc get pods -n dpf-operator-system
 show "DPUs" oc get dpu -n dpf-operator-system
 show "DPU services" oc get dpuservices -n dpf-operator-system

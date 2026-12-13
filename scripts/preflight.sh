@@ -16,6 +16,7 @@ oc get crd nodefeaturediscoveries.nfd.openshift.io >/dev/null \
   || die "NodeFeatureDiscovery CRD not found. The NFD operator must already be installed on the management cluster."
 oc get ns openshift-machine-api >/dev/null \
   || die "Namespace openshift-machine-api not found. This install expects a bare-metal management cluster."
+check_control_plane_nodes_ready
 check_hypershift
 require_version_skew
 # Resolve every pinned external artifact (charts, images, the BFB, operator
@@ -56,5 +57,9 @@ if is_zero_trust; then
   check_zero_trust_bmc_reachability
   check_zero_trust_dpu_nic_firmware
 fi
+# Compare every reachable DPU BMC's host trust configuration with
+# DPF_DEPLOYMENT_MODE: hardware that last ran the other mode is flagged
+# here, before anything is installed, instead of stalling a phase later.
+check_dpu_host_trust_mode
 
 log "Preflight ok"

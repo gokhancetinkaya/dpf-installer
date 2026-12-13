@@ -91,6 +91,14 @@ gitops="${GENERATED_DIR}/platform/gitops-operator.yaml"
 grep -F -q "channel: ${GITOPS_OPERATOR_CHANNEL}" "$gitops" || die "GitOps channel was not rendered"
 grep -F -q "startingCSV: ${GITOPS_OPERATOR_CSV}" "$gitops" || die "GitOps CSV was not rendered"
 
+certmanager="${GENERATED_DIR}/platform/cert-manager-operator.yaml"
+grep -F -q "startingCSV: ${CERT_MANAGER_OPERATOR_CSV}" "$certmanager" || die "cert-manager CSV was not rendered"
+grep -F -q "installPlanApproval: Manual" "$certmanager" || die "cert-manager subscription is not Manual"
+
+metallb="${GENERATED_DIR}/platform/metallb-operator.yaml"
+grep -F -q "startingCSV: ${METALLB_OPERATOR_CSV}" "$metallb" || die "MetalLB CSV was not rendered"
+grep -F -q "installPlanApproval: Manual" "$metallb" || die "MetalLB subscription is not Manual"
+
 hbn_src="$(manifest dpu-services/hbn.yaml)"
 hbn_out="${GENERATED_DIR}/dpu-services/hbn.yaml"
 cmp -s "$hbn_src" "$hbn_out" || die "HBN manifest was modified during render"

@@ -17,6 +17,18 @@ if [[ "$WORKER_COUNT" == "0" ]]; then
 fi
 require_workers
 
+# Whether the wait loop may power-cycle a worker chassis unattended when a
+# joined DPU still enforces the Zero Trust host restriction (see
+# ensure_dpus_host_unrestricted in lib.sh). The restore that runs just below
+# already power-cycles every chassis to apply the restored host access, so
+# this only fires when the DPU stays restricted anyway.
+: "${HT_AUTO_POWER_CYCLE:=true}"
+export HT_AUTO_POWER_CYCLE
+case "$HT_AUTO_POWER_CYCLE" in
+  true | false) ;;
+  *) die "HT_AUTO_POWER_CYCLE must be 'true' or 'false' (got '${HT_AUTO_POWER_CYCLE}')" ;;
+esac
+
 # Hardware that last ran Zero Trust has host RShim disabled and the host
 # restricted through the DPU BMC; a host-trusted install needs both turned
 # back on before the DPU OS can be installed from the host over RShim. No-op
@@ -89,8 +101,12 @@ while ((worker_index <= WORKER_COUNT)); do
     # Fail fast when the discovered hardware is outside the supported
     # envelope: more than one DPU per node, or a non-dual-port DPU.
     validate_dpu_hardware
-    state="$(oc get bmh "$WORKER_NAME" -n openshift-machine-api -o jsonpath='{.status.provisioning.state}' 2>/dev/null || true)"
-    hostname="$(oc get bmh "$WORKER_NAME" -n openshift-machine-api -o jsonpath='{.status.hardware.hostname}' 2>/dev/null || true)"
+    # Fail fast when a joined DPU still enforces the Zero Trust host
+    # restriction; without this it only surfaces as a stall in DPF's
+    # Initialize Interface phase until DPU_READY_TIMEOUT.
+    ensure_dpus_host_unrestricted "$worker_index"
+    state="$(oc_poll get bmh "$WORKER_NAME" -n openshift-machine-api -o jsonpath='{.status.provisioning.state}' || true)"
+    hostname="$(oc_poll get bmh "$WORKER_NAME" -n openshift-machine-api -o jsonpath='{.status.hardware.hostname}' || true)"
     if [[ "$state" != "$last_state" || "$hostname" != "$last_hostname" ]]; then
       log "BareMetalHost ${WORKER_NAME}: state=${state:-unknown} hostname=${hostname:-unknown}"
       last_state="$state"
@@ -130,6 +146,17 @@ while ((worker_index <= WORKER_COUNT)); do
         dpu_wait_logged=1
         log "Node is Ready; waiting for its DPUs to become Ready as well"
       fi
+    fi
+    # Completion must not live only inside the detection branches above:
+    # new_ready_node matches each node exactly once (the claim excludes it
+    # from later iterations), and a customDeploy BMH's hostname never
+    # resolves through find_worker_node, so on a re-run against an already
+    # joined node — or right after the first claim — neither branch runs.
+    # Without this check, the loop spins past fully Ready DPUs until
+    # DPU_READY_TIMEOUT. A Ready DPU implies its node joined and passed
+    # DPF's operational checks.
+    if dpus_all_ready; then
+      break
     fi
     if ((SECONDS >= join_deadline)); then
       oc get bmh "$WORKER_NAME" -n openshift-machine-api || true

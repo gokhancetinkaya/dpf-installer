@@ -9,3 +9,12 @@ metadata:
 spec:
   serialNumber: "${DPU_SERIAL_NUMBER}"
   bmcIp: "${DPU_BMC_IP}"
+  # DPF's default (OnInitialization) factory-resets the DPU BMC while
+  # initializing the DPUDevice, to purge vendor/shared credentials before
+  # taking ownership. In this lab the reset is unworkable: it clears all
+  # BMC configuration INCLUDING the static network address (the BMC must
+  # DHCP afterwards), and it invalidates the shared root credential every
+  # later phase of this installer uses against the BMC (preflight firmware
+  # reads, trust-state reconciliation, rshim handling). Never keeps the
+  # BMC reachable at its pinned address with the pinned credential.
+  bmcFactoryResetPolicy: Never

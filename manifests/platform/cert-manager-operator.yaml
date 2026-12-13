@@ -22,3 +22,10 @@ spec:
   name: openshift-cert-manager-operator
   source: redhat-operators
   sourceNamespace: openshift-marketplace
+  # Manual InstallPlan approval pins the CSV: the platform phase approves
+  # only the InstallPlan that installs CERT_MANAGER_OPERATOR_CSV, so a newer
+  # version published to the channel mid-install or overnight cannot upgrade
+  # the operator out from under the run (see the GitOps subscription for the
+  # failure this prevents).
+  installPlanApproval: Manual
+  startingCSV: ${CERT_MANAGER_OPERATOR_CSV}

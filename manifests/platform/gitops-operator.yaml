@@ -28,7 +28,15 @@ spec:
       value: "cluster-admin"
     - name: SERVER_CLUSTER_ROLE
       value: "cluster-admin"
-  installPlanApproval: Automatic
+  # Manual InstallPlan approval pins the CSV: the platform phase approves
+  # only the InstallPlan that installs GITOPS_OPERATOR_CSV. With Automatic
+  # approval a channel publishing a newer CSV mid-install upgrades the
+  # operator out from under the run (openshift-gitops-operator v1.21.9
+  # replacing v1.21.3 marks the old CSV's owned Services "Present" without
+  # re-owning them, so they are garbage-collected with the replaced CSV and
+  # the new pod wedges in ContainerCreating waiting for the deleted
+  # serving-cert secret).
+  installPlanApproval: Manual
   name: openshift-gitops-operator
   source: redhat-operators
   sourceNamespace: openshift-marketplace
