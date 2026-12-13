@@ -72,7 +72,7 @@ stop_dpu_watch() {
 trap stop_dpu_watch EXIT
 
 log "Watching DPUs in dpf-operator-system until the worker node is Ready"
-oc get dpu -n dpf-operator-system -w &
+watch_dpu_phases &
 dpu_watch_pid=$!
 
 baseline="$(oc get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" "}{end}' 2>/dev/null || true)"
@@ -91,9 +91,11 @@ while ((worker_index <= WORKER_COUNT)); do
   use_worker "$worker_index"
   log "Waiting up to ${WORKER_JOIN_TIMEOUT}s for ${WORKER_NAME} to join"
   join_deadline=$((SECONDS + WORKER_JOIN_TIMEOUT))
+  join_start=$SECONDS
   deadline_extended=0
   node_ready_logged=0
   dpu_wait_logged=0
+  heartbeat_at=$SECONDS
   last_state=""
   last_hostname=""
   while true; do
@@ -157,6 +159,14 @@ while ((worker_index <= WORKER_COUNT)); do
     # DPF's operational checks.
     if dpus_all_ready; then
       break
+    fi
+    # Long waits stay informational without repeating themselves: the
+    # state-change lines above carry every meaningful event, and this
+    # heartbeat fires only every 5 minutes so a silent phase never looks
+    # like a hang.
+    if ((SECONDS - heartbeat_at >= 300)); then
+      heartbeat_at=$SECONDS
+      log "Still waiting for ${WORKER_NAME} to join (elapsed $((SECONDS - join_start))s of ${WORKER_JOIN_TIMEOUT}s; BMH state=${state:-unknown}, joined node=${new_node:-none})"
     fi
     if ((SECONDS >= join_deadline)); then
       oc get bmh "$WORKER_NAME" -n openshift-machine-api || true

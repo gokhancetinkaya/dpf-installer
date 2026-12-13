@@ -110,7 +110,7 @@ run_phase cluster-prep
 run_phase dpf
 if is_zero_trust; then
   log "Watching DPUs in dpf-operator-system until verification takes over"
-  oc get dpu -n dpf-operator-system -w &
+  watch_dpu_phases &
   dpu_watch_pid=$!
   trap stop_dpu_watch EXIT
 fi

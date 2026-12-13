@@ -85,6 +85,28 @@ log() {
   printf '==> %s\n' "$*"
 }
 
+# Background watcher that logs each DPU's phase once and then only when it
+# changes (raw 'oc get dpu -w' repeats whole table rows on every status
+# update, which drowns the phase story). Prints "DPU <name>: phase <p>",
+# the same shape as the verify phase's snapshot lines. Runs forever; the
+# caller kills it (trap) when its phase ends.
+watch_dpu_phases() {
+  local line name phase
+  local -A last=()
+  while true; do
+    while IFS= read -r line; do
+      [[ "$line" == *" "* ]] || continue
+      name="${line%% *}"
+      phase="${line#* }"
+      [[ -n "${last["$name"]:-}" && "${last["$name"]}" == "$phase" ]] && continue
+      last["$name"]="$phase"
+      log "DPU ${name}: phase ${phase}"
+    done < <(oc get dpu -n dpf-operator-system \
+      -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.phase}{"\n"}{end}' 2>/dev/null)
+    sleep 15
+  done
+}
+
 die() {
   printf 'ERROR: %s\n' "$*" >&2
   exit 1
@@ -1367,6 +1389,15 @@ list_dpu_serial_variables() {
   compgen -A variable | grep -E '^DPU[1-9][0-9]*_SERIAL$' | sort -V || true
 }
 
+# Prints the configured DPU serial values (DPU<n>_SERIAL), one per line.
+dpu_serial_values() {
+  local serial_var
+  while IFS= read -r serial_var; do
+    [[ -n "${!serial_var:-}" ]] || continue
+    printf '%s\n' "${!serial_var}"
+  done < <(list_dpu_serial_variables)
+}
+
 # Zero Trust DPU serials name DPUDevice/DPUNode objects (dpu-node-<serial>),
 # and DPF derives those names from the lower-cased serial. Normalize every
 # DPU<n>_SERIAL to lowercase so either case works in .env; the upper-case
@@ -1698,7 +1729,7 @@ power_on_zero_trust_hosts() {
   # BMC briefly unreachable while the DPU is being reset — a healthy install
   # must not fail over that.
   if [[ "$powered_any" == true ]]; then
-    wait_zero_trust_dpu_bmcs_reachable "powering on the server chassis"
+    wait_zero_trust_dpu_bmcs_reachable "powering on the chassis"
   fi
 }
 
@@ -1887,7 +1918,7 @@ wait_zero_trust_dpu_bmcs_reachable() {
 power_cycle_zero_trust_chassis() {
   local host_index
   (($# > 0)) || die "power_cycle_zero_trust_chassis requires at least one chassis index"
-  log "Power-cycling server chassis $* to apply pending DPU firmware config"
+  log "Power-cycling chassis $* to apply the pending DPU BMC configuration"
   for host_index in "$@"; do
     chassis_reset "$host_index" PowerCycle
   done
@@ -2369,7 +2400,7 @@ reset_zero_trust_privilege_controls() {
       log "DPU BMC ${bmc_ip}: no granular host privilege control is Enabled"
       continue
     fi
-    log "DPU BMC ${bmc_ip}: host privilege controls Enabled in force: ${in_force}, pending: ${pending}"
+    log "DPU BMC ${bmc_ip}: granular privilege controls Enabled in force: ${in_force}, pending: ${pending}"
     reset_ips+=("$bmc_ip")
     if [[ "$in_force" != "none" ]]; then
       verify_ips+=("$bmc_ip")
@@ -2456,7 +2487,7 @@ reset_zero_trust_privilege_controls() {
         # retrying rather than treating silence as a wrong value.
         problems+="${bmc_ip} (no answer from its BMC),"
       elif [[ "$state" != "Disabled" ]]; then
-        problems+="${bmc_ip} (HostRshim ${state}),"
+        problems+="${bmc_ip} (host RShim ${state}),"
       fi
     done
     [[ -z "$problems" ]] && break
@@ -2468,7 +2499,7 @@ reset_zero_trust_privilege_controls() {
     sleep 20
   done
   if ((${#rshim_ips[@]} > 0)); then
-    log "Host RShim is Disabled in force on every power-cycled DPU BMC"
+    log "host RShim Disabled verified in force on every power-cycled DPU BMC"
   fi
 }
 
@@ -2525,7 +2556,7 @@ restore_host_trusted_dpus() {
     if [[ -z "$mode" ]]; then
       die "DPU BMC ${bmc_ip}: host privilege mode is not readable; no DPU BMC was changed"
     fi
-    log "DPU BMC ${bmc_ip}: HostRshim ${state}, host privilege ${mode}"
+    log "DPU BMC ${bmc_ip}: host RShim ${state}, host privilege ${mode}"
     [[ "$state" == "Enabled" && "$mode" == "Privileged" ]] || trusted=false
   done <<<"$bmc_ips"
 
@@ -2594,7 +2625,7 @@ restore_host_trusted_dpus() {
         failed+=("$bmc_ip")
         continue
       fi
-      log "DPU BMC ${bmc_ip}: host RShim Enabled and host privilege requested"
+      log "DPU BMC ${bmc_ip}: host RShim Enabled and host privilege Privileged requested (pending until the chassis power cycle)"
     done <<<"$bmc_ips"
     if ((${#failed[@]} > 0)); then
       die "Could not request host RShim and host privilege on DPU BMC ${failed[*]}. Make both changes on each listed DPU BMC while its chassis is on (POST '{\"HostRshim\":\"Enabled\"}' to https://<dpu-bmc>/${ZT_HOST_RSHIM_SET_PATH} and grant every host privilege control; see the 'Returning to host-trusted after Zero Trust' section in README.md), then re-run 'make workers'."
@@ -2610,7 +2641,7 @@ restore_host_trusted_dpus() {
   # workers phase (see ensure_dpus_host_unrestricted) verifies the enforced
   # state and fails fast if the cycle did not clear it.
   local host_index trust trust_start
-  log "Power-cycling ${WORKER_COUNT} server chassis so the restored host access takes effect"
+  log "Power-cycling all ${WORKER_COUNT} chassis to apply the restored host access"
   for ((host_index = 1; host_index <= WORKER_COUNT; host_index++)); do
     chassis_graceful_power_cycle "$host_index"
   done
@@ -2632,7 +2663,7 @@ restore_host_trusted_dpus() {
       log "DPU BMC ${bmc_ip}: host privilege reads '${trust:-unreadable}'; retrying while bmcweb settles after the power cycle (${WAIT_SHORT}s budget)"
       sleep 10
     done
-    log "DPU BMC ${bmc_ip}: host RShim Enabled and host privilege granted, applied by the power cycle"
+    log "DPU BMC ${bmc_ip}: host RShim Enabled and host privilege Privileged verified in force after the power cycle"
   done <<<"$bmc_ips"
   # No guard priming here: this cycle applied the BMC layer only. The
   # workers loop's recovery (SSH un-restrict + its own cycle) stays
@@ -3014,8 +3045,8 @@ check_known_dpus_nic_firmware() {
     [[ -n "${seen[$bmc_ip]:-}" ]] && continue
     seen["$bmc_ip"]=1
     version="$(dpu_bmc_nic_fw_version "$bmc_ip")"
-    check_dpu_nic_firmware "DPU at BMC ${bmc_ip}" "$version"
-    dpu_bmc_log_firmware_inventory "$bmc_ip" "DPU at BMC ${bmc_ip}"
+    check_dpu_nic_firmware "DPU BMC ${bmc_ip}" "$version"
+    dpu_bmc_log_firmware_inventory "$bmc_ip" "DPU BMC ${bmc_ip}"
   done <<<"$bmc_ips"
 }
 

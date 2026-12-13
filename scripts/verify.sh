@@ -85,15 +85,23 @@ PY
 }
 
 # Waits until the hosted cluster behind the given kubeconfig reports stable
-# (clusteroperators settle for 2m), when this oc supports it.
+# (clusteroperators settle for 2m), when this oc supports it. The oc tool's
+# own per-tick progress lines ("All clusteroperators are still stable after
+# Ns") are suppressed — the log records the start and the outcome only; on
+# failure the tool's tail is dumped for diagnosis.
 wait_hosted_cluster_stable() {
-  local hosted_kubeconfig="$1"
+  local hosted_kubeconfig="$1" out rc
   if oc adm wait-for-stable-cluster --help >/dev/null 2>&1; then
-    log "Waiting for the hosted cluster to be stable"
-    (
-      export KUBECONFIG="$hosted_kubeconfig"
-      oc adm wait-for-stable-cluster --minimum-stable-period=2m --timeout=20m
-    )
+    log "Waiting up to 20m for the hosted cluster clusteroperators to stay stable for 2m"
+    if out="$(KUBECONFIG="$hosted_kubeconfig" \
+        oc adm wait-for-stable-cluster --minimum-stable-period=2m --timeout=20m 2>&1)"; then
+      log "Hosted cluster is stable: $(head -n 1 <<<"$out")"
+    else
+      rc=$?
+      log "Hosted cluster did not reach stability; the wait tool's last messages:"
+      tail -n 5 <<<"$out" | sed 's/^/  /'
+      die "oc adm wait-for-stable-cluster failed (exit ${rc})"
+    fi
   else
     log "WARNING: 'oc adm wait-for-stable-cluster' is not available in this oc; skipping the hosted-cluster stability check"
   fi
@@ -126,78 +134,62 @@ require_dpudeployment() {
   log "DPUDeployment dpudeployment exists"
 }
 
-verify_zero_trust() {
-  local hosted_kubeconfig start ready
-  local -a serials=()
-  local serial_var
-  while IFS= read -r serial_var; do
-    [[ -n "${!serial_var}" ]] || continue
-    serials+=("${!serial_var}")
-  done < <(list_dpu_serial_variables)
+# Waits for every checked DPU to be Ready (see dpus_status). The per-poll
+# snapshots are logged change-only (a long DPU provisioning passes through
+# OSPreparing/OSInstalling/DPUConfig/...; repeating "phase X" every 30s for
+# 40 minutes adds nothing); the final state is always logged in full, and a
+# timeout re-prints the full snapshot plus every non-True DPU condition
+# before failing. Identical in both modes: with serial arguments only those
+# DPUs are checked (zero-trust serial inventory), without them every DPU
+# object is checked and at least one must exist (host-trusted discovery).
+verify_deployment() {
+  local hosted_kubeconfig="$1"
+  shift
+  local start=$SECONDS pretty heartbeat_at=$SECONDS ok
+  local -a serials=("$@")
+  local last_snapshot=""
 
-  # Zero Trust always creates the DPUDeployment, so a missing one fails
-  # instead of skipping.
-  require_dpudeployment
-  hosted_kubeconfig="$(ensure_hosted_kubeconfig)"
-  log "Using hosted kubeconfig ${hosted_kubeconfig}"
-
-  log "Waiting up to ${DPU_READY_TIMEOUT}s for every configured DPU to reach phase Ready and join the hosted cluster"
-  start=$SECONDS
+  log "Waiting up to ${DPU_READY_TIMEOUT}s for every DPU to reach phase Ready and join the hosted cluster"
   while true; do
-    ready=true
-    if ! dpus_status "$hosted_kubeconfig" "${serials[@]}"; then
-      ready=false
+    ok=true
+    pretty="$(dpus_status "$hosted_kubeconfig" "${serials[@]}" 2>/dev/null)" || ok=false
+    if [[ "$pretty" != "$last_snapshot" && -n "${pretty//[$'\n']/}" ]]; then
+      printf '%s\n' "$pretty"
+      last_snapshot="$pretty"
+      # Any change resets the heartbeat timer below: events carry the story.
+      heartbeat_at=$SECONDS
     fi
-    if [[ "$ready" == true ]]; then
-      log "Every configured DPU is Ready and its hosted Node is Ready"
+    if [[ "$ok" == true ]]; then
+      log "Every DPU is Ready and its hosted Node is Ready"
       break
     fi
     if ((SECONDS - start >= DPU_READY_TIMEOUT)); then
       dpus_status "$hosted_kubeconfig" "${serials[@]}" || true
       print_dpu_conditions
-      die "Timed out waiting for the configured DPUs to become Ready. Watch 'oc get dpu -A -w' and re-run 'make verify'."
-    fi
-    sleep 30
-  done
-  oc get dpu -n dpf-operator-system
-
-  wait_hosted_cluster_stable "$hosted_kubeconfig"
-}
-
-# The host-trusted end state is the Zero Trust end state: every DPU in phase
-# Ready, its hosted-cluster Node Ready (the DPU joins the hosted cluster as
-# a node named after itself in both modes), and a stable hosted cluster.
-# DPUs come from dpu-detector discovery instead of a serial inventory, so
-# every DPU object in dpf-operator-system is checked.
-verify_host_trusted() {
-  local start=$SECONDS hosted_kubeconfig
-  require_dpudeployment
-  hosted_kubeconfig="$(ensure_hosted_kubeconfig)"
-  log "Using hosted kubeconfig ${hosted_kubeconfig}"
-
-  log "Waiting up to ${DPU_READY_TIMEOUT}s for every DPU to reach phase Ready and join the hosted cluster"
-  while true; do
-    if dpus_status "$hosted_kubeconfig"; then
-      log "Every DPU is Ready and its hosted Node is Ready"
-      break
-    fi
-    if ((SECONDS - start >= DPU_READY_TIMEOUT)); then
-      dpus_status "$hosted_kubeconfig" || true
-      print_dpu_conditions
       die "Timed out waiting for the DPUs to become Ready. Watch 'oc get dpu -A -w' and re-run 'make verify'."
     fi
+    # A heartbeat only when nothing has changed for 5 minutes, so a silent
+    # DPU pipeline never looks like a hang.
+    if ((SECONDS - heartbeat_at >= 300)); then
+      heartbeat_at=$SECONDS
+      log "Still waiting for every DPU to be Ready (elapsed $((SECONDS - start))s of ${DPU_READY_TIMEOUT}s)"
+    fi
     sleep 30
   done
   oc get dpu -n dpf-operator-system
 
   wait_hosted_cluster_stable "$hosted_kubeconfig"
 }
+
+require_dpudeployment
+hosted_kubeconfig="$(ensure_hosted_kubeconfig)"
+log "Using hosted kubeconfig ${hosted_kubeconfig}"
 
 if is_zero_trust; then
   require_zero_trust
-  verify_zero_trust
+  verify_deployment "$hosted_kubeconfig" $(dpu_serial_values)
 else
-  verify_host_trusted
+  verify_deployment "$hosted_kubeconfig"
 fi
 
 log "Deployment verification passed"
