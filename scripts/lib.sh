@@ -1996,23 +1996,26 @@ chassis_indexes_for_dpu_nodes() {
 # generations).
 ZT_HOST_RSHIM_PATH="redfish/v1/Systems/Bluefield/Oem/Nvidia"
 ZT_HOST_RSHIM_SET_PATH="${ZT_HOST_RSHIM_PATH}/Actions/HostRshim.Set"
-# Host privilege controls live at different Redfish locations across DPU BMC
-# firmware generations; both expose the same eight granular controls:
-# - "config" (older): HostPrivilegeConfig (plus /Settings for pending
-#   values) under the network adapter, a PrivilegeSettings map with a
-#   PrivilegeMode preset, written with PATCH.
-# - "external" (newer): Connectx/ExternalHostPrivileges under the OEM
-#   computer system, an ExternalHostPrivilege map of HostPriv* keys, written
-#   by POSTing the ExternalHostPrivilege.Set action.
+# Host privilege controls on DPU BMC firmware >= v26.01 live in the Redfish
+# HostPrivilegeConfig document under the network adapter: a
+# PrivilegeSettings map of the eight granular controls plus a PrivilegeMode
+# preset, with a /Settings sibling carrying the pending (requested, not yet
+# in force) values; both are written with PATCH and applied at the next
+# chassis power cycle. BMC firmware older than v26.01 exposed only the
+# Connectx/ExternalHostPrivileges map — that write path is no longer
+# supported; on such firmware the installer skips the BMC privilege layer
+# with a warning (the BFB_BMC_FW preflight check explains the upgrade) and
+# the ARM-side mlxprivhost recovery plus the workers-phase DMS check remain
+# the enforcement safety nets. Host RShim is available on every firmware
+# generation.
 ZT_PRIVILEGE_CONFIG_PATH="redfish/v1/Chassis/Card1/NetworkAdapters/NvidiaNetworkAdapter/Oem/Nvidia/HostPrivilegeConfig"
-ZT_PRIVILEGE_EXTERNAL_PATH="redfish/v1/Systems/Bluefield/Oem/Nvidia/Connectx/ExternalHostPrivileges"
 
-# Prints the host privilege schema ("config" or "external") a DPU BMC
-# firmware uses, or nothing when the firmware exposes no host privilege
-# controls. Returns 1 when a privilege document cannot be read (BMC
-# unreachable, credentials rejected), which callers treat as fatal. Warnings
-# go to stderr: this function is called in command substitution, so its
-# stdout must carry only the schema.
+# Prints "config" when the DPU BMC firmware exposes the Redfish
+# HostPrivilegeConfig schema, or nothing when it does not (BMC firmware
+# older than v26.01, or a BMC that only 404s). Returns 1 when the privilege
+# document cannot be read (BMC unreachable, credentials rejected), which
+# callers treat as fatal. Warnings go to stderr: this function is called in
+# command substitution, so its stdout must carry only the schema.
 dpu_bmc_privilege_schema() {
   local bmc_ip="$1" response code
   response="$(dpu_bmc_redfish GET "https://${bmc_ip}/${ZT_PRIVILEGE_CONFIG_PATH}")"
@@ -2025,55 +2028,25 @@ dpu_bmc_privilege_schema() {
     printf 'WARNING: DPU BMC %s: host privilege document %s returned HTTP %s\n' "$bmc_ip" "$ZT_PRIVILEGE_CONFIG_PATH" "${code:-no answer}" >&2
     return 1
   fi
-  response="$(dpu_bmc_redfish GET "https://${bmc_ip}/${ZT_PRIVILEGE_EXTERNAL_PATH}")"
-  code="$(bmc_redfish_code "$response")"
-  if [[ "$code" =~ ^2 ]]; then
-    printf 'external\n'
-    return 0
-  fi
-  if [[ "$code" != "404" ]]; then
-    printf 'WARNING: DPU BMC %s: host privilege document %s returned HTTP %s\n' "$bmc_ip" "$ZT_PRIVILEGE_EXTERNAL_PATH" "${code:-no answer}" >&2
-    return 1
-  fi
   return 0
 }
 
-# Prints the Redfish path of a host privilege document for a firmware
-# schema: "force" is the document in force, "settings" the pending one.
-# Newer firmware has no separate pending document, so both kinds read the
-# same resource.
+# Prints the Redfish path of a host privilege document: "force" is the
+# document in force, "settings" the pending one.
 dpu_bmc_privilege_path() {
-  local schema="$1" kind="$2"
-  case "$schema" in
-    config)
-      if [[ "$kind" == "settings" ]]; then
-        printf '%s/Settings' "$ZT_PRIVILEGE_CONFIG_PATH"
-      else
-        printf '%s' "$ZT_PRIVILEGE_CONFIG_PATH"
-      fi
-      ;;
-    external)
-      printf '%s' "$ZT_PRIVILEGE_EXTERNAL_PATH"
-      ;;
-  esac
+  local kind="$1"
+  if [[ "$kind" == "settings" ]]; then
+    printf '%s/Settings' "$ZT_PRIVILEGE_CONFIG_PATH"
+  else
+    printf '%s' "$ZT_PRIVILEGE_CONFIG_PATH"
+  fi
 }
 
-# Prints the JSON key holding the granular controls for a firmware schema.
-dpu_bmc_privilege_container() {
-  case "$1" in
-    config) printf 'PrivilegeSettings' ;;
-    external) printf 'ExternalHostPrivilege' ;;
-  esac
-}
-
-# Prints the comma-separated granular control keys for a firmware schema.
-# The documents also carry non-control fields (a PrivilegeMode preset, bool
-# flags), so only these keys are compared.
+# Prints the comma-separated granular control keys. The documents also
+# carry non-control fields (the PrivilegeMode preset, bool flags), so only
+# these keys are compared.
 dpu_bmc_privilege_keys() {
-  case "$1" in
-    config) printf 'FirmwareUpdate,FlashAccess,GlobalParametersAccess,HostParametersAccess,InternalCPUAccess,NicReset,PccUpdate,PortAccess' ;;
-    external) printf 'HostPrivFwUpdate,HostPrivFlashAccess,HostPrivNicReset,HostPrivNvGlobal,HostPrivNvHost,HostPrivNvInternalCpu,HostPrivNvPort,HostPrivPccUpdate' ;;
-  esac
+  printf 'FirmwareUpdate,FlashAccess,GlobalParametersAccess,HostParametersAccess,InternalCPUAccess,NicReset,PccUpdate,PortAccess'
 }
 
 # Prints the number of network ports (eth*) of a DPU's adapter, read through
@@ -2178,7 +2151,7 @@ check_dpu_bmc_firmware() {
   if [[ "$version" == "$BFB_BMC_FW" ]]; then
     log "${label} runs BMC firmware ${version}, matching BFB_BMC_FW"
   else
-    log "WARNING: ${label} runs BMC firmware ${version}, but BFB_BMC_FW pins ${BFB_BMC_FW}. On BMC firmware older than v26.01 the Redfish HostPrivilegeConfig schema does not exist: mode switching falls back to the granular controls and the ARM-side SSH recovery, which requires the ZT-era DPU OS image with MFT tools to still be installed (the host-trusted flow's image has none). Update the BMC (extract bf3-bmc-fw.fwpkg from a DOCA fw-bundle and push it via UpdateService), or correct BFB_BMC_FW if the pin is stale."
+    log "WARNING: ${label} runs BMC firmware ${version}, but BFB_BMC_FW pins ${BFB_BMC_FW}. On BMC firmware older than v26.01 the Redfish HostPrivilegeConfig schema does not exist, so the installer cannot reconcile the BMC privilege layer; the ARM-side mlxprivhost recovery and the workers-phase DMS check remain the enforcement safety nets on such firmware. Update the BMC (extract bf3-bmc-fw.fwpkg from a DOCA per-SKU fw-bundle, push it via UpdateService/update and activate it — a bfb re-provision converges the BMC back to the bundle's matched version), or correct BFB_BMC_FW if the pin is stale."
   fi
 }
 
@@ -2238,11 +2211,10 @@ dpu_bmc_read_key_with_retry() {
 # matches the comparison ("enabled", "not_default", or "not_enabled"), comma
 # separated, or "none". Prints nothing when the document is unreadable.
 dpu_bmc_host_privilege_controls() {
-  local bmc_ip="$1" schema="$2" kind="$3" compare="$4"
-  local path container keys response code body
-  path="$(dpu_bmc_privilege_path "$schema" "$kind")"
-  container="$(dpu_bmc_privilege_container "$schema")"
-  keys="$(dpu_bmc_privilege_keys "$schema")"
+  local bmc_ip="$1" kind="$2" compare="$3"
+  local path keys response code body
+  path="$(dpu_bmc_privilege_path "$kind")"
+  keys="$(dpu_bmc_privilege_keys)"
   response="$(dpu_bmc_redfish GET "https://${bmc_ip}/${path}")"
   code="$(bmc_redfish_code "$response")"
   body="$(bmc_redfish_body "$response")"
@@ -2253,8 +2225,8 @@ try:
     d = json.load(sys.stdin)
 except Exception:
     sys.exit(1)
-keys = sys.argv[3].split(",")
-s = d.get(sys.argv[2])
+keys = sys.argv[2].split(",")
+s = d.get("PrivilegeSettings")
 if not isinstance(s, dict) or any(not isinstance(s.get(k), str) for k in keys):
     sys.exit(1)
 compare = sys.argv[1]
@@ -2269,37 +2241,27 @@ for key in keys:
     if ok:
         match.append(key)
 print(",".join(match) if match else "none")
-' "$compare" "$container" "$keys" 2>/dev/null
+' "$compare" "$keys" 2>/dev/null
 }
 
 # Prints "trusted" when the DPU BMC grants the host everything a
-# host-trusted install needs — host RShim Enabled plus, on the config
-# schema, PrivilegeMode Privileged, and on the external schema, every
-# granular control Enabled — or "restricted" when it carries Zero Trust's
-# host-isolating configuration. Prints nothing when the state cannot be
-# read. This reports only what the BMC was asked to enforce: whether the
-# DPU's NIC firmware actually enforces it is observable only from the host
-# (see dms_host_trust_level), after a real chassis power cycle applied it.
+# host-trusted install needs — host RShim Enabled plus PrivilegeMode
+# Privileged in the HostPrivilegeConfig document — or "restricted" when it
+# carries Zero Trust's host-isolating configuration. Prints nothing when
+# the state cannot be read. This reports only what the BMC was asked to
+# enforce: whether the DPU's NIC firmware actually enforces it is
+# observable only from the host (see dms_host_trust_level), after a real
+# chassis power cycle applied it.
 dpu_bmc_host_trust_state() {
-  local bmc_ip="$1" schema="$2" state mode not_enabled
+  local bmc_ip="$1" state mode
   state="$(dpu_bmc_redfish_value "$bmc_ip" "$ZT_HOST_RSHIM_PATH" HostRshim || true)"
   [[ "$state" == "Enabled" || "$state" == "Disabled" ]] || return 1
-  if [[ "$schema" == "config" ]]; then
-    mode="$(dpu_bmc_redfish_value "$bmc_ip" "$ZT_PRIVILEGE_CONFIG_PATH" PrivilegeMode || true)"
-    [[ -n "$mode" ]] || return 1
-    if [[ "$state" == "Enabled" && "$mode" == "Privileged" ]]; then
-      printf 'trusted'
-    else
-      printf 'restricted'
-    fi
+  mode="$(dpu_bmc_redfish_value "$bmc_ip" "$ZT_PRIVILEGE_CONFIG_PATH" PrivilegeMode || true)"
+  [[ -n "$mode" ]] || return 1
+  if [[ "$state" == "Enabled" && "$mode" == "Privileged" ]]; then
+    printf 'trusted'
   else
-    not_enabled="$(dpu_bmc_host_privilege_controls "$bmc_ip" "$schema" force not_enabled || true)"
-    [[ -n "$not_enabled" ]] || return 1
-    if [[ "$state" == "Enabled" && "$not_enabled" == "none" ]]; then
-      printf 'trusted'
-    else
-      printf 'restricted'
-    fi
+    printf 'restricted'
   fi
 }
 
@@ -2318,55 +2280,22 @@ dpu_bmc_redfish_write() {
 }
 
 # Body that resets every granular host privilege control to Default while
-# keeping the host at the Privileged preset, for older (config-schema) DPU
-# BMC firmware; see reset_zero_trust_privilege_controls.
+# keeping the host at the Privileged preset; see
+# reset_zero_trust_privilege_controls.
 ZT_HOST_PRIVILEGE_DEFAULT_BODY='{"PrivilegeSettings":{"FirmwareUpdate":"Default","FlashAccess":"Default","GlobalParametersAccess":"Default","HostParametersAccess":"Default","InternalCPUAccess":"Default","NicReset":"Default","PccUpdate":"Default","PortAccess":"Default","HostPrivilegeLevel":"Privileged","ManagementInterfaceEnabled":true,"PortOwnerEnabled":true,"ReadCountersEnabled":true,"TracerEnabled":true}}'
 
 # Requests every granular host privilege control on a DPU BMC be set to the
-# given value ("Default" or "Enabled"). Older (config-schema) firmware is
-# written by PATCHing the HostPrivilegeConfig Settings document (Default
-# sends the full reset body; Enabled sends the Privileged preset). Newer
-# (external-schema) firmware is written by POSTing the
-# ExternalHostPrivilege.Set action with every control. Returns 1 (does not
-# die) on failure so callers can collect failures.
+# given value ("Default" or "Enabled") by PATCHing the HostPrivilegeConfig
+# Settings document (Default sends the full reset body; Enabled sends the
+# Privileged preset). Returns 1 (does not die) on failure so callers can
+# collect failures.
 dpu_bmc_request_privilege_controls() {
-  local bmc_ip="$1" schema="$2" value="$3"
-  local response code out target json
-  case "$schema" in
-    config)
-      if [[ "$value" == "Default" ]]; then
-        dpu_bmc_redfish_write PATCH "https://${bmc_ip}/${ZT_PRIVILEGE_CONFIG_PATH}/Settings" "$ZT_HOST_PRIVILEGE_DEFAULT_BODY"
-      else
-        dpu_bmc_redfish_write PATCH "https://${bmc_ip}/${ZT_PRIVILEGE_CONFIG_PATH}/Settings" '{"PrivilegeMode":"Privileged"}'
-      fi
-      ;;
-    external)
-      response="$(dpu_bmc_redfish GET "https://${bmc_ip}/${ZT_PRIVILEGE_EXTERNAL_PATH}")"
-      code="$(bmc_redfish_code "$response")"
-      [[ "$code" =~ ^2 ]] || return 1
-      out="$(printf '%s\n' "$(bmc_redfish_body "$response")" | python3 -c '
-import json, sys
-try:
-    d = json.load(sys.stdin)
-except Exception:
-    sys.exit(1)
-target = ((d.get("Actions") or {}).get("#ExternalHostPrivilege.Set") or {}).get("target", "")
-values = {k: sys.argv[1] for k, v in (d.get("ExternalHostPrivilege") or {}).items() if isinstance(v, str)}
-print(target)
-print(json.dumps(values))
-' "$value" 2>/dev/null)" || return 1
-      target="$(head -n 1 <<<"$out")"
-      json="$(tail -n +2 <<<"$out")"
-      if [[ -z "$target" || "$json" == "{}" ]]; then
-        log "WARNING: DPU BMC ${bmc_ip}: no ExternalHostPrivilege.Set action with controls was found"
-        return 1
-      fi
-      dpu_bmc_redfish_write POST "https://${bmc_ip}${target}" "$json"
-      ;;
-    *)
-      return 1
-      ;;
-  esac
+  local bmc_ip="$1" value="$2"
+  if [[ "$value" == "Default" ]]; then
+    dpu_bmc_redfish_write PATCH "https://${bmc_ip}/${ZT_PRIVILEGE_CONFIG_PATH}/Settings" "$ZT_HOST_PRIVILEGE_DEFAULT_BODY"
+  else
+    dpu_bmc_redfish_write PATCH "https://${bmc_ip}/${ZT_PRIVILEGE_CONFIG_PATH}/Settings" '{"PrivilegeMode":"Privileged"}'
+  fi
 }
 
 # Before a Zero Trust install, prepares every DPU BMC for host isolation.
@@ -2392,7 +2321,7 @@ print(json.dumps(values))
 reset_zero_trust_privilege_controls() {
   local bmc_ips bmc_ip schema state in_force pending index start not_applied
   local -a reset_ips=() verify_ips=() rshim_ips=() failed=()
-  local -A cycle_set=() schema_for=()
+  local -A cycle_set=()
   local cycle_all=false
 
   bmc_ips="$(list_zero_trust_dpu_bmc_ips)"
@@ -2428,12 +2357,11 @@ reset_zero_trust_privilege_controls() {
       die "DPU BMC ${bmc_ip}: host privilege controls are not readable; no DPU BMC was changed"
     fi
     if [[ -z "$schema" ]]; then
-      log "DPU BMC ${bmc_ip}: firmware exposes no host privilege controls; nothing to reset"
+      log "DPU BMC ${bmc_ip}: firmware predates the Redfish HostPrivilegeConfig schema (older than v26.01); no privilege controls to reset — the host RShim handling below still runs"
       continue
     fi
-    schema_for["$bmc_ip"]="$schema"
-    in_force="$(dpu_bmc_host_privilege_controls "$bmc_ip" "$schema" force enabled || true)"
-    pending="$(dpu_bmc_host_privilege_controls "$bmc_ip" "$schema" settings enabled || true)"
+    in_force="$(dpu_bmc_host_privilege_controls "$bmc_ip" force enabled || true)"
+    pending="$(dpu_bmc_host_privilege_controls "$bmc_ip" settings enabled || true)"
     if [[ -z "$in_force" || -z "$pending" ]]; then
       die "DPU BMC ${bmc_ip}: host privilege controls are not readable; no DPU BMC was changed"
     fi
@@ -2466,21 +2394,15 @@ reset_zero_trust_privilege_controls() {
     log "DPU BMC ${bmc_ip}: host RShim Disabled requested (pending until the chassis power cycle)"
   done
   for bmc_ip in "${reset_ips[@]}"; do
-    if ! dpu_bmc_request_privilege_controls "$bmc_ip" "${schema_for[$bmc_ip]}" Default; then
+    if ! dpu_bmc_request_privilege_controls "$bmc_ip" Default; then
       failed+=("$bmc_ip")
       continue
     fi
-    pending="$(dpu_bmc_host_privilege_controls "$bmc_ip" "${schema_for[$bmc_ip]}" settings not_default || true)"
+    pending="$(dpu_bmc_host_privilege_controls "$bmc_ip" settings not_default || true)"
     if [[ "$pending" != "none" ]]; then
-      if [[ "${schema_for[$bmc_ip]}" == "config" ]]; then
-        log "WARNING: DPU BMC ${bmc_ip}: host privilege Settings has '${pending:-no answer}' not Default after the PATCH"
-        failed+=("$bmc_ip")
-        continue
-      fi
-      # Newer firmware has no separate pending document; the values can
-      # apply at the next power cycle. The in-force check after the cycle
-      # below is the gate.
-      log "DPU BMC ${bmc_ip}: privilege values do not read Default yet; they may apply at the next power cycle"
+      log "WARNING: DPU BMC ${bmc_ip}: host privilege Settings has '${pending:-no answer}' not Default after the PATCH"
+      failed+=("$bmc_ip")
+      continue
     fi
     log "DPU BMC ${bmc_ip}: granular host privilege controls Default requested"
   done
@@ -2510,7 +2432,7 @@ reset_zero_trust_privilege_controls() {
   while true; do
     not_applied=""
     for bmc_ip in "${verify_ips[@]}"; do
-      in_force="$(dpu_bmc_host_privilege_controls "$bmc_ip" "${schema_for[$bmc_ip]}" force not_default || true)"
+      in_force="$(dpu_bmc_host_privilege_controls "$bmc_ip" force not_default || true)"
       [[ "$in_force" == "none" ]] || not_applied+=" ${bmc_ip} (${in_force:-no answer})"
     done
     [[ -z "$not_applied" ]] && break
@@ -2571,7 +2493,7 @@ reset_zero_trust_privilege_controls() {
 # workers phase (BareMetalHost) provisions from there and verifies the
 # enforced state (see ensure_dpus_host_unrestricted).
 restore_host_trusted_dpus() {
-  local bmc_ips bmc_ip schema state mode not_enabled trusted=true
+  local bmc_ips bmc_ip schema state mode trusted=true
   local serial_var serial oob_ip unrestrict serial_with_oob=false
   local arm_cleared_any=false
   local -a failed=()
@@ -2589,33 +2511,22 @@ restore_host_trusted_dpus() {
   power_on_zero_trust_hosts
   printf '%s\n' "$bmc_ips" | wait_dpu_bmcs_reachable "powering on the chassis"
 
-  local -A schema_for=()
   while IFS= read -r bmc_ip; do
     [[ -n "$bmc_ip" ]] || continue
     if ! schema="$(dpu_bmc_privilege_schema "$bmc_ip")"; then
       die "DPU BMC ${bmc_ip}: host privilege controls are not readable; no DPU BMC was changed"
     fi
-    [[ -n "$schema" ]] || die "DPU BMC ${bmc_ip}: firmware exposes no host privilege controls; turn host RShim back on manually with POST '{\"HostRshim\":\"Enabled\"}' to https://${bmc_ip}/${ZT_HOST_RSHIM_SET_PATH}"
-    schema_for["$bmc_ip"]="$schema"
+    [[ -n "$schema" ]] || die "DPU BMC ${bmc_ip}: firmware predates the Redfish HostPrivilegeConfig schema (older than v26.01), so the BMC privilege layer cannot be restored or verified. Update the BMC firmware (see the BFB_BMC_FW preflight warning), or turn host RShim back on manually with POST '{\"HostRshim\":\"Enabled\"}' to https://${bmc_ip}/${ZT_HOST_RSHIM_SET_PATH} and rely on the ARM-side mlxprivhost recovery"
     dpu_bmc_read_key_with_retry "$bmc_ip" "$ZT_HOST_RSHIM_PATH" HostRshim '^(Enabled|Disabled)$' state || true
     if [[ "$state" != "Enabled" && "$state" != "Disabled" ]]; then
       die "DPU BMC ${bmc_ip}: HostRshim reads '${state:-no answer}'; no DPU BMC was changed"
     fi
-    if [[ "$schema" == "config" ]]; then
-      mode="$(dpu_bmc_redfish_value "$bmc_ip" "$ZT_PRIVILEGE_CONFIG_PATH" PrivilegeMode || true)"
-      if [[ -z "$mode" ]]; then
-        die "DPU BMC ${bmc_ip}: host privilege mode is not readable; no DPU BMC was changed"
-      fi
-      log "DPU BMC ${bmc_ip}: HostRshim ${state}, host privilege ${mode}"
-      [[ "$state" == "Enabled" && "$mode" == "Privileged" ]] || trusted=false
-    else
-      not_enabled="$(dpu_bmc_host_privilege_controls "$bmc_ip" "$schema" force not_enabled || true)"
-      if [[ -z "$not_enabled" ]]; then
-        die "DPU BMC ${bmc_ip}: host privilege controls are not readable; no DPU BMC was changed"
-      fi
-      log "DPU BMC ${bmc_ip}: HostRshim ${state}, host privilege controls not Enabled: ${not_enabled}"
-      [[ "$state" == "Enabled" && "$not_enabled" == "none" ]] || trusted=false
+    mode="$(dpu_bmc_redfish_value "$bmc_ip" "$ZT_PRIVILEGE_CONFIG_PATH" PrivilegeMode || true)"
+    if [[ -z "$mode" ]]; then
+      die "DPU BMC ${bmc_ip}: host privilege mode is not readable; no DPU BMC was changed"
     fi
+    log "DPU BMC ${bmc_ip}: HostRshim ${state}, host privilege ${mode}"
+    [[ "$state" == "Enabled" && "$mode" == "Privileged" ]] || trusted=false
   done <<<"$bmc_ips"
 
   # The BMC documents only reflect what was requested. The enforced Zero
@@ -2673,17 +2584,15 @@ restore_host_trusted_dpus() {
         failed+=("$bmc_ip")
         continue
       fi
-      if ! dpu_bmc_request_privilege_controls "$bmc_ip" "${schema_for[$bmc_ip]}" Enabled; then
+      if ! dpu_bmc_request_privilege_controls "$bmc_ip" Enabled; then
         failed+=("$bmc_ip")
         continue
       fi
-      if [[ "${schema_for[$bmc_ip]}" == "config" ]]; then
-        mode="$(dpu_bmc_redfish_value "$bmc_ip" "${ZT_PRIVILEGE_CONFIG_PATH}/Settings" PrivilegeMode || true)"
-        if [[ "$mode" != "Privileged" ]]; then
-          log "WARNING: DPU BMC ${bmc_ip}: host privilege Settings reads '${mode:-no answer}' after the PATCH"
-          failed+=("$bmc_ip")
-          continue
-        fi
+      mode="$(dpu_bmc_redfish_value "$bmc_ip" "${ZT_PRIVILEGE_CONFIG_PATH}/Settings" PrivilegeMode || true)"
+      if [[ "$mode" != "Privileged" ]]; then
+        log "WARNING: DPU BMC ${bmc_ip}: host privilege Settings reads '${mode:-no answer}' after the PATCH"
+        failed+=("$bmc_ip")
+        continue
       fi
       log "DPU BMC ${bmc_ip}: host RShim Enabled and host privilege requested"
     done <<<"$bmc_ips"
@@ -2715,7 +2624,7 @@ restore_host_trusted_dpus() {
     trust_start=$SECONDS
     trust=""
     while true; do
-      trust="$(dpu_bmc_host_trust_state "$bmc_ip" "${schema_for[$bmc_ip]}" || true)"
+      trust="$(dpu_bmc_host_trust_state "$bmc_ip" || true)"
       [[ "$trust" == "trusted" ]] && break
       if ((SECONDS - trust_start >= WAIT_SHORT)); then
         die "DPU BMC ${bmc_ip}: host privilege still reads ${trust:-unreadable} ${WAIT_SHORT}s after the power cycle. Grant host RShim and every host privilege control on it again (see the 'Returning to host-trusted after Zero Trust' section in README.md), then re-run 'make workers'."
@@ -2773,10 +2682,10 @@ check_dpu_host_trust_mode() {
     check_dpu_bmc_firmware "DPU BMC ${bmc_ip}" "$bmc_ip"
     schema="$(dpu_bmc_privilege_schema "$bmc_ip" || true)"
     if [[ -z "$schema" ]]; then
-      log "WARNING: DPU BMC ${bmc_ip} answered but exposed no readable host privilege controls; skipping its mode check"
+      log "WARNING: DPU BMC ${bmc_ip} answered but its firmware predates the Redfish HostPrivilegeConfig schema (older than v26.01), so its trust configuration cannot be compared; skipping its mode check"
       continue
     fi
-    trust="$(dpu_bmc_host_trust_state "$bmc_ip" "$schema" || true)"
+    trust="$(dpu_bmc_host_trust_state "$bmc_ip" || true)"
     if [[ -z "$trust" ]]; then
       log "DPU BMC ${bmc_ip} did not answer (its chassis may be powered off); skipping its mode check"
       continue

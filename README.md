@@ -272,19 +272,19 @@ Controls stay `Enabled`, and `HostRshim` becomes stale, only when no
 install ran after `make restore-host-trusted-dpus`, so this normally
 changes nothing.
 
-Where the controls live depends on the DPU BMC firmware generation, and the
-installer detects it per BMC: older firmware exposes a
-`HostPrivilegeConfig` document (a `PrivilegeSettings` map with a
-`PrivilegeMode` preset) under
+The controls live in the Redfish `HostPrivilegeConfig` document (a
+`PrivilegeSettings` map with a `PrivilegeMode` preset) under
 `/redfish/v1/Chassis/Card1/NetworkAdapters/NvidiaNetworkAdapter/Oem/Nvidia`,
-written with `PATCH`; newer firmware exposes
-`Connectx/ExternalHostPrivileges` (a map of `HostPrivFwUpdate`,
-`HostPrivFlashAccess`, `HostPrivNicReset`, `HostPrivNvGlobal`,
-`HostPrivNvHost`, `HostPrivNvInternalCpu`, `HostPrivNvPort`, and
-`HostPrivPccUpdate`) under
-`/redfish/v1/Systems/Bluefield/Oem/Nvidia`, written by POSTing the
-`ExternalHostPrivilege.Set` action. Host RShim is always POST
-`HostRshim.Set` on `/redfish/v1/Systems/Bluefield/Oem/Nvidia/Actions`.
+written with `PATCH` to its `/Settings` sibling; both are applied at the
+next chassis power cycle. The schema exists on DPU BMC firmware v26.01 and
+newer. Firmware older than v26.01 exposed only the
+`Connectx/ExternalHostPrivileges` map — that write path is no longer
+supported: on such firmware the installer skips the BMC privilege layer
+with a warning, the `BFB_BMC_FW` preflight check explains the upgrade, and
+the ARM-side `mlxprivhost` recovery plus the workers-phase DMS check
+remain the enforcement safety nets. Host RShim is available on every
+firmware generation, always POST `HostRshim.Set` on
+`/redfish/v1/Systems/Bluefield/Oem/Nvidia/Actions`.
 
 `make dpf` checks every known DPU BMC (`DPU<n>_BMC_IP`, or the discovered
 `DPUDevice` addresses in scanning mode) at the end of the phase, requests
@@ -297,20 +297,12 @@ mapping), then confirms the controls read `Default` and `HostRshim` reads
 BMC cannot show whether one is pending, so the request is re-sent on every
 run until a cycle has applied it. Re-run the whole step by hand with
 `make reset-dpu-privilege-controls`. To fix a BMC manually, set every
-control to `Default` (older firmware):
+control to `Default`:
 
 ```bash
 curl -k -u root -X PATCH -H 'Content-Type: application/json' \
   -d '{"PrivilegeSettings":{"FirmwareUpdate":"Default","FlashAccess":"Default","GlobalParametersAccess":"Default","HostParametersAccess":"Default","InternalCPUAccess":"Default","NicReset":"Default","PccUpdate":"Default","PortAccess":"Default","HostPrivilegeLevel":"Privileged","ManagementInterfaceEnabled":true,"PortOwnerEnabled":true,"ReadCountersEnabled":true,"TracerEnabled":true}}' \
   https://<DPU_BMC_IP>/redfish/v1/Chassis/Card1/NetworkAdapters/NvidiaNetworkAdapter/Oem/Nvidia/HostPrivilegeConfig/Settings
-```
-
-or, on newer firmware:
-
-```bash
-curl -k -u root -X POST -H 'Content-Type: application/json' \
-  -d '{"HostPrivFwUpdate":"Default","HostPrivFlashAccess":"Default","HostPrivNicReset":"Default","HostPrivNvGlobal":"Default","HostPrivNvHost":"Default","HostPrivNvInternalCpu":"Default","HostPrivNvPort":"Default","HostPrivPccUpdate":"Default"}' \
-  https://<DPU_BMC_IP>/redfish/v1/Systems/Bluefield/Oem/Nvidia/Connectx/ExternalHostPrivileges/Actions/ExternalHostPrivileges.Set
 ```
 
 then power-cycle the chassis that DPU sits in. To disable host RShim:
