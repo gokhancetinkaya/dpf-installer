@@ -672,7 +672,7 @@ dpus_all_ready() {
 # Chassis indexes that the workers wait loop already recovered once in this
 # run (SSH un-restrict + power cycle, see ensure_dpus_host_unrestricted). A
 # DPU that still reads RESTRICTED after its chassis is in here needs a
-# human; cycling again would loop forever. restore_host_trusted_dpus does
+# human; cycling again would loop forever. prepare_dpu_for_host_trusted does
 # NOT prime this: its power cycle applies the BMC layer only, and its SSH
 # un-restrict (the step the loop's recovery centers on) may legitimately
 # have been skipped there because the DPU OS was still booting.
@@ -748,7 +748,7 @@ for item in data.get("items", []):
 # configuration: no DPU BMC privilege setting clears it, and it survives
 # chassis power cycles, MCU resets, and AC removal. Only 'mlxprivhost ... p'
 # run on the DPU OS itself (the trusted side) clears it, followed by a
-# chassis power cycle. restore_host_trusted_dpus does exactly that
+# chassis power cycle. prepare_dpu_for_host_trusted does exactly that
 # automatically whenever a DPU<n>_OOB_IP is configured; this loop is the
 # safety net for a DPU that reads RESTRICTED anyway mid-provisioning, where
 # the enforcement is observable from the host (mlxprivhost in the DMS pod).
@@ -1538,7 +1538,7 @@ load_host_bmc() {
 
 # Requires the server BMC address, user, and password for every chassis
 # 1..WORKER_COUNT. Used by Zero Trust (chassis power and reboot automation)
-# and by restore-host-trusted-dpus.
+# and by prepare-dpu-for-host-trusted.
 require_host_bmc_inventory() {
   local host_index
   [[ "$WORKER_COUNT" =~ ^[0-9]+$ ]] || die "WORKER_COUNT must be a number (got '${WORKER_COUNT}')"
@@ -2312,7 +2312,7 @@ dpu_bmc_redfish_write() {
 
 # Body that resets every granular host privilege control to Default while
 # keeping the host at the Privileged preset; see
-# reset_zero_trust_privilege_controls.
+# prepare_dpu_for_zero_trust.
 ZT_HOST_PRIVILEGE_DEFAULT_BODY='{"PrivilegeSettings":{"FirmwareUpdate":"Default","FlashAccess":"Default","GlobalParametersAccess":"Default","HostParametersAccess":"Default","InternalCPUAccess":"Default","NicReset":"Default","PccUpdate":"Default","PortAccess":"Default","HostPrivilegeLevel":"Privileged","ManagementInterfaceEnabled":true,"PortOwnerEnabled":true,"ReadCountersEnabled":true,"TracerEnabled":true}}'
 
 # Requests every granular host privilege control on a DPU BMC be set to the
@@ -2330,7 +2330,7 @@ dpu_bmc_request_privilege_controls() {
 }
 
 # Before a Zero Trust install, prepares every DPU BMC for host isolation.
-# Two layers, mirroring restore_host_trusted_dpus in the other direction:
+# Two layers, mirroring prepare_dpu_for_host_trusted in the other direction:
 # 1. The granular host privilege controls are set back to Default: a DPU
 #    BMC with one of the eight controls Enabled rejects the host
 #    restriction DPF applies during Zero Trust provisioning, so the DPU
@@ -2349,15 +2349,17 @@ dpu_bmc_request_privilege_controls() {
 # running Zero Trust host is never touched. Runs at the end of the dpf
 # phase, once DPUDevices exist (scanning mode discovers the BMC addresses
 # there).
-reset_zero_trust_privilege_controls() {
+prepare_dpu_for_zero_trust() {
   local bmc_ips bmc_ip schema state in_force pending index start not_applied
   local -a reset_ips=() verify_ips=() rshim_ips=() failed=()
   local -A cycle_set=()
   local cycle_all=false
+  log "Preparing the DPU hardware for zero-trust provisioning"
 
   bmc_ips="$(list_zero_trust_dpu_bmc_ips)"
   if [[ -z "${bmc_ips//$'\n'/}" ]]; then
     log "No DPU BMC addresses are known yet; skipping the host privilege control and host RShim checks"
+    log "DPU hardware prepared for zero-trust provisioning"
     return 0
   fi
 
@@ -2414,6 +2416,7 @@ reset_zero_trust_privilege_controls() {
 
   if ((${#reset_ips[@]} == 0 && ${#rshim_ips[@]} == 0)); then
     log "Every DPU BMC already has Default privilege controls and Disabled host RShim"
+    log "DPU hardware prepared for zero-trust provisioning"
     return 0
   fi
 
@@ -2438,11 +2441,12 @@ reset_zero_trust_privilege_controls() {
     log "DPU BMC ${bmc_ip}: granular host privilege controls Default requested"
   done
   if ((${#failed[@]} > 0)); then
-    die "Could not prepare the DPU BMCs ${failed[*]} for Zero Trust (host privilege controls Default / host RShim Disabled). Set each up by hand (see the 'Host privilege controls before a Zero Trust install' section in README.md), then power-cycle the chassis of each and re-run 'make reset-dpu-privilege-controls'."
+    die "Could not prepare the DPU BMCs ${failed[*]} for Zero Trust (host privilege controls Default / host RShim Disabled). Set each up by hand (see the 'Host privilege controls before a Zero Trust install' section in README.md), then power-cycle the chassis of each and re-run 'make prepare-dpu-for-zero-trust'."
   fi
 
   if ((${#verify_ips[@]} == 0 && ${#rshim_ips[@]} == 0)); then
     log "No host privilege control is Enabled in force and no host RShim is Enabled; no power cycle is needed"
+    log "DPU hardware prepared for zero-trust provisioning"
     return 0
   fi
 
@@ -2468,7 +2472,7 @@ reset_zero_trust_privilege_controls() {
     done
     [[ -z "$not_applied" ]] && break
     if ((SECONDS - start >= 120)); then
-      die "Host privilege controls are not Default in force after the power cycle on${not_applied}. The Zero Trust install would stay in DPU Config; re-run 'make reset-dpu-privilege-controls'."
+      die "Host privilege controls are not Default in force after the power cycle on${not_applied}. The Zero Trust install would stay in DPU Config; re-run 'make prepare-dpu-for-zero-trust'."
     fi
     sleep 20
   done
@@ -2494,13 +2498,14 @@ reset_zero_trust_privilege_controls() {
     if ((SECONDS - start >= 300)); then
       problems="${problems%,}"
       problems="${problems//,/ and }"
-      die "Host RShim did not become Disabled in force after the power cycle: ${problems}. While it stays Enabled the BMC RShim cannot engage (RShim has a single owner) and the Zero Trust install stalls in Config FW Parameters; re-run 'make reset-dpu-privilege-controls'."
+      die "Host RShim did not become Disabled in force after the power cycle: ${problems}. While it stays Enabled the BMC RShim cannot engage (RShim has a single owner) and the Zero Trust install stalls in Config FW Parameters; re-run 'make prepare-dpu-for-zero-trust'."
     fi
     sleep 20
   done
   if ((${#rshim_ips[@]} > 0)); then
     log "host RShim Disabled verified in force on every power-cycled DPU BMC"
   fi
+  log "DPU hardware prepared for zero-trust provisioning"
 }
 
 # Turns host access back on after a Zero Trust install, undoing both layers
@@ -2523,15 +2528,17 @@ reset_zero_trust_privilege_controls() {
 # confirm its configuration survived. The chassis ends powered on; the
 # workers phase (BareMetalHost) provisions from there and verifies the
 # enforced state (see ensure_dpus_host_unrestricted).
-restore_host_trusted_dpus() {
+prepare_dpu_for_host_trusted() {
   local bmc_ips bmc_ip schema state mode trusted=true
   local serial_var serial oob_ip unrestrict serial_with_oob=false
   local arm_cleared_any=false
   local -a failed=()
+  log "Preparing the DPU hardware for host-trusted provisioning"
 
   bmc_ips="$(list_zero_trust_dpu_bmc_ips)"
   if [[ -z "${bmc_ips//$'\n'/}" ]]; then
     log "No DPU BMC addresses are known (set DPU<n>_BMC_IP, or run against a cluster with DPUDevices); skipping the host RShim restore"
+    log "DPU hardware prepared for host-trusted provisioning"
     return 0
   fi
   while IFS= read -r bmc_ip; do
@@ -2605,6 +2612,7 @@ restore_host_trusted_dpus() {
 
   if [[ "$trusted" == true && "$arm_cleared_any" == false ]]; then
     log "Every DPU BMC already has host RShim Enabled and host privilege fully granted in force; nothing to restore"
+    log "DPU hardware prepared for host-trusted provisioning"
     return 0
   fi
 
@@ -2665,6 +2673,7 @@ restore_host_trusted_dpus() {
     done
     log "DPU BMC ${bmc_ip}: host RShim Enabled and host privilege Privileged verified in force after the power cycle"
   done <<<"$bmc_ips"
+  log "DPU hardware prepared for host-trusted provisioning"
   # No guard priming here: this cycle applied the BMC layer only. The
   # workers loop's recovery (SSH un-restrict + its own cycle) stays
   # available for a DPU whose ARM-side restriction could not be cleared
@@ -2674,7 +2683,7 @@ restore_host_trusted_dpus() {
 # Preflight comparison of every known DPU BMC's host trust configuration
 # against DPF_DEPLOYMENT_MODE. The BMC documents show only what was
 # requested — Zero Trust writes the host-isolating configuration there,
-# restore_host_trusted_dpus grants host access — and each phase script
+# prepare_dpu_for_host_trusted grants host access — and each phase script
 # reconciles its own mode ('make dpf' resets the controls in zero-trust,
 # 'make workers' restores them in host-trusted, both followed by a chassis
 # power cycle that applies them). This check front-loads the obvious

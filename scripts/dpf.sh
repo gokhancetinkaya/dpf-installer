@@ -84,7 +84,7 @@ if is_zero_trust; then
   # After the inventory exists (scanning mode discovers the DPU BMC addresses
   # there), reset any granular DPU BMC host privilege control to Default so
   # the mlxprivhost host restriction is not rejected during provisioning.
-  reset_zero_trust_privilege_controls
+  prepare_dpu_for_zero_trust
 fi
 
 log "DPF operator configured"

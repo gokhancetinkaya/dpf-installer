@@ -33,7 +33,7 @@ esac
 # restricted through the DPU BMC; a host-trusted install needs both turned
 # back on before the DPU OS can be installed from the host over RShim. No-op
 # when no DPU BMC addresses are known and the cluster has no DPUDevices.
-restore_host_trusted_dpus
+prepare_dpu_for_host_trusted
 
 apply_manifest "$(manifest workers/provisioning.yaml)"
 

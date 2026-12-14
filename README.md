@@ -116,8 +116,8 @@ Each phase can be run on its own, and each one is safe to re-run:
 | `make observability` | Enables user-workload monitoring and a DOCA Telemetry dashboard |
 | `make external-reboot` | `zero-trust` only: power-cycles the chassis behind any `DPUNode` requesting an external reboot (only the chassis each `DPU<n>_HOST` maps to, or every chassis when no mapping is set) and clears its annotation |
 | `make verify` | Waits until every DPU is in phase `Ready`, its hosted-cluster Node (the DPU joins the hosted cluster as a node named after itself in both modes) is Ready, and the hosted cluster is stable. In `zero-trust` mode each configured serial is checked; in `host-trusted` mode every discovered DPU. `make install` runs this in both modes |
-| `make reset-dpu-privilege-controls` | `zero-trust` only: re-runs the granular host privilege control reset **and host RShim disable** that `make dpf` performs automatically |
-| `make restore-host-trusted-dpus` | `host-trusted` only: turns host access back on after Zero Trust — rewrites host RShim and host privilege through every known DPU BMC, clears the ARM-latched `mlxprivhost` restriction over SSH to each DPU OS (when `DPU<n>_OOB_IP` is set), then power-cycles every chassis so the restored access is actually enforced before provisioning starts |
+| `make prepare-dpu-for-zero-trust` | `zero-trust` only: re-runs the granular host privilege control reset **and host RShim disable** that `make dpf` performs automatically |
+| `make prepare-dpu-for-host-trusted` | `host-trusted` only: turns host access back on after Zero Trust — rewrites host RShim and host privilege through every known DPU BMC, clears the ARM-latched `mlxprivhost` restriction over SSH to each DPU OS (when `DPU<n>_OOB_IP` is set), then power-cycles every chassis so the restored access is actually enforced before provisioning starts |
 
 ## Zero Trust mode
 
@@ -269,7 +269,7 @@ have to be undone before a Zero Trust run. A DPU BMC with one of its
 eight granular host privilege controls set to `Enabled` also rejects the
 host restriction, and the DPU then stalls in the `DPU Config` phase.
 Controls stay `Enabled`, and `HostRshim` becomes stale, only when no
-install ran after `make restore-host-trusted-dpus`, so this normally
+install ran after `make prepare-dpu-for-host-trusted`, so this normally
 changes nothing.
 
 The controls live in the Redfish `HostPrivilegeConfig` document (a
@@ -296,7 +296,7 @@ mapping), then confirms the controls read `Default` and `HostRshim` reads
 `Disabled`. Host RShim writes apply only at a chassis power cycle and the
 BMC cannot show whether one is pending, so the request is re-sent on every
 run until a cycle has applied it. Re-run the whole step by hand with
-`make reset-dpu-privilege-controls`. To fix a BMC manually, set every
+`make prepare-dpu-for-zero-trust`. To fix a BMC manually, set every
 control to `Default`:
 
 ```bash
@@ -323,7 +323,7 @@ from the host over RShim with the host unrestricted. Hardware that last ran
 Zero Trust would therefore stall at the DPU OS install in a host-trusted
 run.
 
-`make restore-host-trusted-dpus` (run automatically at the start of `make
+`make prepare-dpu-for-host-trusted` (run automatically at the start of `make
 workers` in host-trusted mode) turns both layers back on: it powers every
 chassis on so the DPU BMCs answer, verifies the current state, and unless
 every BMC already grants host RShim and host privilege, requests them

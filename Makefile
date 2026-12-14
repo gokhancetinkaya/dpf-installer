@@ -2,7 +2,7 @@ SHELL := /bin/bash
 ROOT := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
 .DEFAULT_GOAL := help
-.PHONY: help check render install preflight platform cluster-prep dpf dpu-services hosted injector workers kata deploy-kata-test cleanup-kata-vfs hosted-scc observability status external-reboot verify reset-dpu-privilege-controls restore-host-trusted-dpus
+.PHONY: help check render install preflight platform cluster-prep dpf dpu-services hosted injector workers kata deploy-kata-test cleanup-kata-vfs hosted-scc observability status external-reboot verify prepare-dpu-for-zero-trust prepare-dpu-for-host-trusted
 
 help:
 	@printf '%s\n' \
@@ -54,12 +54,12 @@ help:
 		'                  phase Ready and (zero-trust) every hosted Node Ready with a' \
 		'                  stable hosted cluster. make install runs it automatically at' \
 		'                  the end of a zero-trust install with ZT_AUTO_POWER_CYCLE=true' \
-		'  reset-dpu-privilege-controls' \
+		'  prepare-dpu-for-zero-trust' \
 		'                  Zero Trust only: set granular DPU BMC host privilege controls' \
 		'                  back to Default (and power-cycle the affected chassis) so the' \
 		'                  mlxprivhost host restriction is not rejected. make dpf does' \
 		'                  this automatically; re-run it here after a manual fix' \
-		'  restore-host-trusted-dpus' \
+		'  prepare-dpu-for-host-trusted' \
 		'                  host-trusted only: turn host RShim and host privilege back on' \
 		'                  through every known DPU BMC after Zero Trust, then power the' \
 		'                  chassis off so the next power-on applies both. make workers' \
@@ -129,8 +129,8 @@ external-reboot:
 verify:
 	bash "$(ROOT)scripts/verify.sh"
 
-reset-dpu-privilege-controls:
-	bash "$(ROOT)scripts/dpu-bmc.sh" reset-privilege-controls
+prepare-dpu-for-zero-trust:
+	bash "$(ROOT)scripts/dpu-bmc.sh" prepare-zero-trust
 
-restore-host-trusted-dpus:
-	bash "$(ROOT)scripts/dpu-bmc.sh" restore-host-trusted
+prepare-dpu-for-host-trusted:
+	bash "$(ROOT)scripts/dpu-bmc.sh" prepare-host-trusted
