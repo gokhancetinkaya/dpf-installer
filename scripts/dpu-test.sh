@@ -8,7 +8,10 @@
 #   2. NIC firmware initialization (dmesg: probe success vs error -110)
 #   3. Port count and link status (sysfs netdevs, carrier, speed)
 #   4. rshim availability and PCI mapping (when the rshim driver is loaded)
-#   5. Optional (--reflash <bfb>): BFB push via bfb-install. The verdict is
+#   5. Host trust level: PRIVILEGED vs RESTRICTED via mlxprivhost (best
+#      effort — needs MFT on the bench host; RESTRICTED blocks the host
+#      from flashing or configuring the DPU)
+#   6. Optional (--reflash <bfb>): BFB push via bfb-install. The verdict is
 #      derived from the boot-chain signatures (BL2 -> UEFI -> eMMC -> kernel):
 #      "eMMC access fail" fails, a completed chain passes even if bfb-install
 #      times out afterwards (the RHCOS BFB cannot finish installing without a
@@ -258,7 +261,35 @@ for slot in "${SLOTS[@]}"; do
     fi
   fi
 
-  # 5. Optional BFB reflash (the definitive storage + boot-chain test)
+  # 5. Host trust level (best effort: mlxprivhost needs MFT on this host)
+  if command -v mlxprivhost >/dev/null 2>&1; then
+    mst_dev="$(ls /dev/mst/*pciconf* 2>/dev/null | head -n1)"
+    if [[ -n "$mst_dev" ]]; then
+      trust_level="$(sudo mlxprivhost -d "$mst_dev" q 2>/dev/null \
+        | sed -n 's/^level[[:space:]]*:[[:space:]]*//p' || true)"
+      case "$trust_level" in
+        PRIVILEGED)
+          echo "  Trust level:       PRIVILEGED (host has full access)"
+          ;;
+        RESTRICTED)
+          echo "  Trust level:       RESTRICTED (host access blocked: no flash, no mlxconfig writes)"
+          if [[ "$verdict" != "FAIL" ]]; then
+            verdict="UNKNOWN"
+            reason="host restriction in force; clearing it needs a DPU BMC with the HostPrivilegeConfig schema (PATCH the Privileged preset) or 'mlxprivhost ... p' on the DPU OS, then a chassis power cycle"
+          fi
+          ;;
+        *)
+          echo "  Trust level:       UNKNOWN (mlxprivhost could not read it)"
+          ;;
+      esac
+    else
+      echo "  Trust level:       SKIPPED (no mst device; run 'mst start' first)"
+    fi
+  else
+    echo "  Trust level:       SKIPPED (no MFT tools on this host)"
+  fi
+
+  # 6. Optional BFB reflash (the definitive storage + boot-chain test)
   if (( REFLASH )); then
     if [[ -z "$rshim_dev" ]]; then
       echo "  Reflash:           SKIPPED (no rshim for this DPU)"

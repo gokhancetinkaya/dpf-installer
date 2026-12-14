@@ -105,19 +105,19 @@ Each phase can be run on its own, and each one is safe to re-run:
 
 | Target | What it does |
 | --- | --- |
-| `make preflight` | Checks tools, kubeconfig, NFD, and Hypershift, resolves every pinned external artifact (Helm charts, container images, the BFB, operator CSVs), reads each DPU's installed ConnectX and eBMC firmware over Redfish to warn before an install that would fail on them (the eBMC must be v26.01+ for the Redfish `HostPrivilegeConfig` mode-switch API), and verifies the OLM catalog serves the operator CSV pins (stops after `WAIT_SHORT` when unreadable under `PREFLIGHT_STRICT_ARTIFACTS=true`, the default; `false` warns and skips); in `zero-trust` mode also validates the Zero Trust configuration |
+| `make preflight` | Checks tools, kubeconfig, NFD, and Hypershift, resolves every pinned external artifact (Helm charts, container images, the BFB, operator CSVs), reads each DPU's installed ConnectX and eBMC firmware over Redfish to warn before an install that would fail on them, and verifies the OLM catalog serves the operator CSV pins (stops after `WAIT_SHORT` when unreadable under `PREFLIGHT_STRICT_ARTIFACTS=true`, the default; `false` warns and skips); in `zero-trust` mode also validates the Zero Trust configuration |
 | `make platform` | Installs dpu-worker-config, cert-manager, MetalLB, OpenShift GitOps, and the maintenance operator; dpu-worker-config is `host-trusted` only (`zero-trust` skips it: no host ever joins the management cluster, so the `worker-dpu` MachineConfigPool would stay empty); dpu-worker-config is `host-trusted` only (`zero-trust` skips it: no host ever joins the management cluster, so the `worker-dpu` MachineConfigPool would stay empty); GitOps, cert-manager, and MetalLB each install exactly their pinned CSV — `GITOPS_OPERATOR_CSV`, `CERT_MANAGER_OPERATOR_CSV`, `METALLB_OPERATOR_CSV` — with Manual InstallPlan approval, so a newer CSV published to a channel mid-install or overnight is never auto-upgraded |
 | `make cluster-prep` | Configures NFD and MetalLB, creates the Argo CD instance, and enables global IP forwarding |
 | `make dpf` | Installs the DPF operator and applies `DPFOperatorConfig`; enables kube-apiserver bootstrap-token auth for the DPU agents (both modes); in `zero-trust` mode also powers on each server chassis through its BMC, applies the DPU inventory (`DPUDiscovery` or `DPUDevice`/`DPUNode`), and prepares each DPU BMC for host isolation: resets the granular host privilege controls to `Default` and disables host RShim (single-owner with the BMC RShim DPF enables during provisioning), power-cycling the affected chassis so both apply |
 | `make dpu-services` | Applies the BFB, flavor, `DPUDeployment`, and HBN, OVN-Kubernetes, and DOCA Telemetry configuration (`host-trusted`), or the BFB, Zero Trust flavor, `DPUDeployment`, and HBN-only dual-VRF chain (`zero-trust`) |
 | `make hosted` | Installs the HCP provisioner, creates secrets and the `DPUCluster`, and waits until the provisioner is Ready |
 | `make injector` | Installs the OVN-Kubernetes VF resource injector (`host-trusted` only; refuses in `zero-trust`) |
-| `make workers` | Restores host access on hardware that last ran Zero Trust — rewriting host RShim and host privilege through each DPU BMC, clearing the ARM-latched `mlxprivhost` restriction over SSH to the DPU OS when `DPU<n>_OOB_IP` is set (the BMC settings and power cycles alone never clear it), and power-cycling each chassis so both take effect — then creates BareMetalHosts, approves CSRs, applies the hosted SCC, verifies each joined DPU no longer enforces the restriction (SSH + one power-cycle recovery when `HT_AUTO_POWER_CYCLE=true`), and waits until the worker is Ready (`host-trusted` only; refuses in `zero-trust`) |
+| `make workers` | Restores host access on hardware that last ran Zero Trust — rewriting host RShim and host privilege through each DPU BMC and power-cycling each chassis so the pending writes take effect — then creates BareMetalHosts, approves CSRs, applies the hosted SCC, and waits until the worker is Ready (`host-trusted` only; refuses in `zero-trust`) |
 | `make observability` | Enables user-workload monitoring and a DOCA Telemetry dashboard |
 | `make external-reboot` | `zero-trust` only: power-cycles the chassis behind any `DPUNode` requesting an external reboot (only the chassis each `DPU<n>_HOST` maps to, or every chassis when no mapping is set) and clears its annotation |
 | `make verify` | Waits until every DPU is in phase `Ready`, its hosted-cluster Node (the DPU joins the hosted cluster as a node named after itself in both modes) is Ready, and the hosted cluster is stable. In `zero-trust` mode each configured serial is checked; in `host-trusted` mode every discovered DPU. `make install` runs this in both modes |
 | `make prepare-dpu-for-zero-trust` | `zero-trust` only: re-runs the granular host privilege control reset **and host RShim disable** that `make dpf` performs automatically |
-| `make prepare-dpu-for-host-trusted` | `host-trusted` only: turns host access back on after Zero Trust — rewrites host RShim and host privilege through every known DPU BMC, clears the ARM-latched `mlxprivhost` restriction over SSH to each DPU OS (when `DPU<n>_OOB_IP` is set), then power-cycles every chassis so the restored access is actually enforced before provisioning starts |
+| `make prepare-dpu-for-host-trusted` | `host-trusted` only: turns host access back on after Zero Trust — rewrites host RShim and host privilege through every known DPU BMC, then power-cycles every chassis so the restored access is actually enforced before provisioning starts |
 
 ## Zero Trust mode
 
@@ -276,14 +276,10 @@ The controls live in the Redfish `HostPrivilegeConfig` document (a
 `PrivilegeSettings` map with a `PrivilegeMode` preset) under
 `/redfish/v1/Chassis/Card1/NetworkAdapters/NvidiaNetworkAdapter/Oem/Nvidia`,
 written with `PATCH` to its `/Settings` sibling; both are applied at the
-next chassis power cycle. The schema exists on DPU BMC firmware v26.01 and
-newer. Firmware older than v26.01 exposed only the
-`Connectx/ExternalHostPrivileges` map — that write path is no longer
-supported: on such firmware the installer skips the BMC privilege layer
-with a warning, the `BFB_BMC_FW` preflight check explains the upgrade, and
-the ARM-side `mlxprivhost` recovery plus the workers-phase DMS check
-remain the enforcement safety nets. Host RShim is available on every
-firmware generation, always POST `HostRshim.Set` on
+next chassis power cycle. The schema is required — the installer has no
+fallback write path, and the preflight `BFB_BMC_FW` check warns before an
+install against a BMC that would lack it. Host RShim is
+always POST `HostRshim.Set` on
 `/redfish/v1/Systems/Bluefield/Oem/Nvidia/Actions`.
 
 `make dpf` checks every known DPU BMC (`DPU<n>_BMC_IP`, or the discovered
@@ -324,7 +320,7 @@ Zero Trust would therefore stall at the DPU OS install in a host-trusted
 run.
 
 `make prepare-dpu-for-host-trusted` (run automatically at the start of `make
-workers` in host-trusted mode) turns both layers back on: it powers every
+workers` in host-trusted mode) turns host access back on: it powers every
 chassis on so the DPU BMCs answer, verifies the current state, and unless
 every BMC already grants host RShim and host privilege, requests them
 through each known DPU BMC. It is a no-op when no DPU BMC addresses are
@@ -334,35 +330,23 @@ known (no `DPU<n>_BMC_IP` and no `DPUDevice`s in the cluster). The
 install (see above), so switching between the modes in either direction
 keeps working.
 
-The BMC layer is only half the story, and the BMC documents only show what
-was *requested*. Zero Trust additionally restricts the host with
-`mlxprivhost`, run on the DPU's embedded ARM during provisioning. That
-restriction is latched in the NIC's persistent configuration: no DPU BMC
-privilege setting clears it, and it survives chassis power cycles, DPU
-resets through the DPU's own BMC, and even AC removal. Only
-`sudo mlxprivhost -d /dev/mst/<pciconf device> p` run **on the DPU OS
-itself** (the trusted side) clears it, followed by a chassis power cycle
-(graceful shutdown, brief pause, power on) for the cleared configuration
-to take effect.
-
-`make workers` automates this. Before creating the BareMetalHost — while
-the Zero Trust-era DPU OS, which ships the MFT tools, is still installed —
-the restore step runs the un-restrict over SSH as
-`core@DPU<n>_OOB_IP` with `SSH_KEY` (the provisioner bakes that key into
-every DPU OS ignition), so no extra credentials are needed; set
-`DPU<n>_OOB_IP` in `.env` to enable it. The replacement image the
-host-trusted flow installs on the DPU has no MFT tools, which is why the
-un-restrict must run before the reimage. After provisioning starts, the
-wait loop re-reads the enforced level from the host (`mlxprivhost` in the
-DMS pod DPF schedules on the worker) and, on a DPU still reading
-`RESTRICTED`, retries the SSH un-restrict and power-cycles that worker's
-chassis once (`HT_AUTO_POWER_CYCLE`, default `true`; `false` fails with
-the manual procedure instead). A DPU that is still restricted after that
-fails the install with the complete manual procedure (run `mlxprivhost
-... p` on the DPU OS, power-cycle the chassis, re-run `make workers`)
-rather than hanging until `DPU_READY_TIMEOUT`. `make preflight`
-additionally prints an early warning whenever a reachable DPU BMC still
-carries the other mode's configuration.
+The BMC documents only show what was *requested*. Zero Trust additionally
+restricts the host with `mlxprivhost`, run on the DPU's embedded ARM during
+provisioning, and that restriction lives in the NIC's persistent
+configuration — it survives chassis power cycles, DPU resets through the
+DPU's own BMC, and even AC removal. On healthy hardware the BMC-layer
+restore clears it as well: the `Privileged` preset rewrite plus the chassis
+power cycle bring the NIC-enforced level back to PRIVILEGED too (verified
+end to end — the DPU pipeline provisions cleanly). A restore that did not
+take — wedged BMC-to-NIC forwarding, an unusual firmware — surfaces as a
+stall in DPF's Initialize Interface phase (flint `MFE_NO_FLASH_DETECTED`)
+until `DPU_READY_TIMEOUT`; recover by re-running
+`make prepare-dpu-for-host-trusted`, or POST `HostRshim: Enabled` and PATCH
+the `Privileged` preset through the DPU BMC by hand, then power-cycle the
+chassis and re-run `make workers`. `scripts/dpu-test.sh` reads the enforced
+level directly (`mlxprivhost` on the bench host) for standalone
+verification. `make preflight` additionally prints an early warning
+whenever a reachable DPU BMC still carries the other mode's configuration.
 
 ## Supported DPU hardware
 
@@ -416,8 +400,13 @@ ssh root@<host> ./dpu-test.sh
 
 It prints a PASS/FAIL verdict per installed DPU: PCIe presence, NIC firmware
 initialization (the `probe ... error -110` signature of a dead DPU), port
-count and link status, and the rshim mapping. Plain ConnectX NICs are detected
-and skipped. It is non-destructive by default.
+count and link status, the rshim mapping, and the host trust level
+(`PRIVILEGED` vs `RESTRICTED` via `mlxprivhost`, when MFT is on the bench
+host — a `RESTRICTED` DPU blocks host flash access and mlxconfig writes;
+recover it with `make prepare-dpu-for-host-trusted` or the manual Redfish
+procedure in the 'Returning to host-trusted after Zero Trust' section).
+Plain ConnectX NICs are detected and skipped. It is non-destructive by
+default.
 
 With `--reflash` (optionally a BFB path or URL, defaulting to the installer's
 BFB) it also streams the BFB to each DPU and judges the hardware from the

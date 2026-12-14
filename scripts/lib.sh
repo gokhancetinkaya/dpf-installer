@@ -127,7 +127,18 @@ start_logging() {
   mkdir -p "$dir" 2>/dev/null || return 0
   chmod 700 "$dir" 2>/dev/null || true
   export DPF_LOG_FILE="${dir}/${name}-$(date +%Y%m%d-%H%M%S).log"
-  exec > >(tee -a -- "$DPF_LOG_FILE") 2>&1
+  # Prefix every line with its wall-clock time, the same on the console
+  # and in the log file, so the log is self-describing for later analysis
+  # and for the CLI UI. awk's strftime stamps without a per-line date(1)
+  # fork; non-GNU awks without strftime fall back to the plain mirror.
+  if awk 'BEGIN { if (strftime("%Y-%m-%d %H:%M:%S") == "") exit 1 }' 2>/dev/null; then
+    exec > >(awk '{
+      printf "[%s] %s\n", strftime("%Y-%m-%d %H:%M:%S"), $0
+      fflush()
+    }' | tee -a -- "$DPF_LOG_FILE") 2>&1
+  else
+    exec > >(tee -a -- "$DPF_LOG_FILE") 2>&1
+  fi
   log "Mirroring output to ${DPF_LOG_FILE}"
 }
 
@@ -165,7 +176,6 @@ MANAGED_VARS=(
   HELM_TIMEOUT WAIT_SHORT WAIT_MEDIUM WAIT_CONDITIONS WAIT_HOSTED
   WORKER_JOIN_TIMEOUT DPU_READY_TIMEOUT APPLY_RETRIES
   DPF_DEPLOYMENT_MODE ZT_DPU_DISCOVERY_MODE
-  HT_AUTO_POWER_CYCLE
   PREFLIGHT_STRICT_ARTIFACTS
   DPU_AGENT_BOOTSTRAP_CREDENTIAL
 )
@@ -182,7 +192,7 @@ load_env() {
     if [[ "$v" =~ ^WORKER_[0-9]+_ ]]; then
       unset "$v"
     fi
-    if [[ "$v" =~ ^DPU[1-9][0-9]*_(SERIAL|BMC_IP|HOST|OOB_IP)$ ]]; then
+    if [[ "$v" =~ ^DPU[1-9][0-9]*_(SERIAL|BMC_IP|HOST)$ ]]; then
       unset "$v"
     fi
   done
@@ -666,294 +676,6 @@ dpus_all_ready() {
   for p in $phases; do
     [[ "$p" == "Ready" ]] || return 1
   done
-  return 0
-}
-
-# Chassis indexes that the workers wait loop already recovered once in this
-# run (SSH un-restrict + power cycle, see ensure_dpus_host_unrestricted). A
-# DPU that still reads RESTRICTED after its chassis is in here needs a
-# human; cycling again would loop forever. prepare_dpu_for_host_trusted does
-# NOT prime this: its power cycle applies the BMC layer only, and its SSH
-# un-restrict (the step the loop's recovery centers on) may legitimately
-# have been skipped there because the DPU OS was still booting.
-DPU_TRUST_RECOVERED_CHASSIS=""
-
-# Prints every DMS pod with its node, one "node pod" pair per line, or
-# nothing when DPF has not created a DMS pod yet. The DMS pod is named
-# <node>-dms and runs the hostdriver image, whose tools expose the DPU's
-# enforced host trust state.
-dms_pods() {
-  command -v oc >/dev/null 2>&1 || return 0
-  command -v python3 >/dev/null 2>&1 || return 0
-  oc get pods -n dpf-operator-system -o json 2>/dev/null | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-for item in data.get("items", []):
-    if item["metadata"]["name"].endswith("-dms"):
-        print(item["spec"].get("nodeName", "") + " " + item["metadata"]["name"])
-' 2>/dev/null || true
-}
-
-# Prints the enforced BlueField host trust level ("PRIVILEGED" or
-# "RESTRICTED") of the DPU served by the given DMS pod, or nothing when the
-# query cannot run: the pod is not up yet, the node's DPU PCI address is not
-# labeled (NFD labels it feature.node.kubernetes.io/dpu-0-pci-address), or
-# mlxprivhost fails for any other reason. Always returns 0 — the level is
-# the signal, an empty answer means "unknown yet" — because callers run
-# under set -e and must not die on a not-yet-observable DPU. The BMC
-# documents only show what was requested; this — mlxprivhost inside the DMS
-# pod DPF runs on the worker — is the only place the enforced level is
-# observable, and it is what DPF's Initialize Interface phase depends on: a
-# RESTRICTED DPU fails its capacity check with flint "MFE_NO_FLASH_DETECTED"
-# and stalls there.
-dms_host_trust_level() {
-  local node="$1" pod="$2" pci out level
-  [[ -n "$node" && -n "$pod" ]] || return 0
-  command -v oc >/dev/null 2>&1 || return 0
-  pci="$(oc get node "$node" \
-    -o jsonpath='{.metadata.labels.feature\.node\.kubernetes\.io/dpu-0-pci-address}' 2>/dev/null || true)"
-  if [[ -z "$pci" ]]; then
-    # NFD prunes its labels while a node is down, so right after a (re)boot
-    # the DPU CR's dpudevice-pciAddress label — set at the same time DPF
-    # creates the DMS pod — is the more dependable source.
-    pci="$(oc get dpu -n dpf-operator-system -o json 2>/dev/null | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-for item in data.get("items", []):
-    labels = item["metadata"].get("labels") or {}
-    if labels.get("provisioning.dpu.nvidia.com/dpunode-name") == sys.argv[1]:
-        print(labels.get("provisioning.dpu.nvidia.com/dpudevice-pciAddress", ""))
-        break
-' "$node" 2>/dev/null || true)"
-  fi
-  [[ -n "$pci" ]] || return 0
-  pci="${pci//-/:}.0"
-  out="$(oc exec -n dpf-operator-system "$pod" -c dms -- mlxprivhost -d "$pci" q 2>/dev/null || true)"
-  level="$(sed -n 's/^level[[:space:]]*:[[:space:]]*//p' <<<"$out")"
-  case "$level" in
-    PRIVILEGED | RESTRICTED) printf '%s' "$level" ;;
-  esac
-  return 0
-}
-
-# Safety net for a DPU that still enforces the Zero Trust host restriction.
-# The restriction is latched by the DPU's embedded ARM with mlxprivhost
-# during Zero Trust provisioning and lives in the NIC's persistent
-# configuration: no DPU BMC privilege setting clears it, and it survives
-# chassis power cycles, MCU resets, and AC removal. Only 'mlxprivhost ... p'
-# run on the DPU OS itself (the trusted side) clears it, followed by a
-# chassis power cycle. prepare_dpu_for_host_trusted does exactly that
-# automatically whenever a DPU<n>_OOB_IP is configured; this loop is the
-# safety net for a DPU that reads RESTRICTED anyway mid-provisioning, where
-# the enforcement is observable from the host (mlxprivhost in the DMS pod).
-# Called every iteration of the workers wait loop with the chassis index of
-# the worker being waited on. Returns 0 while every DPU with a DMS pod
-# reads PRIVILEGED (or its level is not observable yet). On a RESTRICTED
-# DPU it tries the SSH un-restrict and, when that clears it, power-cycles
-# the chassis (gated by HT_AUTO_POWER_CYCLE) and returns 0 so the loop
-# keeps waiting. When the chassis was already cycled for this, automatic
-# recovery is disabled, or SSH fails, it dies with the manual procedure —
-# the deployment would otherwise stall in Initialize Interface until
-# DPU_READY_TIMEOUT.
-ensure_dpus_host_unrestricted() {
-  local chassis_index="$1"
-  local node pod level restricted_node="" unrestricted=0 unknown=0 result
-  command -v oc >/dev/null 2>&1 || return 0
-  while read -r node pod; do
-    [[ -n "$node" ]] || continue
-    level="$(dms_host_trust_level "$node" "$pod" || true)"
-    if [[ -z "$level" ]]; then
-      unknown=$((unknown + 1))
-    elif [[ "$level" == "RESTRICTED" ]]; then
-      restricted_node="$node"
-    else
-      unrestricted=$((unrestricted + 1))
-    fi
-  done < <(dms_pods)
-  [[ -n "$restricted_node" ]] || return 0
-  log "DPU on node ${restricted_node} enforces the Zero Trust host restriction (mlxprivhost level RESTRICTED):"
-  log "flash access from the host is blocked, so DPF will stall in the Initialize Interface phase."
-  if [[ "$DPU_TRUST_RECOVERED_CHASSIS" == *" $chassis_index "* ]]; then
-    die "The DPU on node ${restricted_node} is still restricted after the automated recovery ran. $(dpu_unrestrict_instructions)"
-  fi
-  if [[ "${HT_AUTO_POWER_CYCLE:-true}" != "true" ]]; then
-    die "HT_AUTO_POWER_CYCLE=false. $(dpu_unrestrict_instructions)"
-  fi
-  result="$(dpu_try_unrestrict "$restricted_node" || true)"
-  case "$result" in
-    cleared)
-      log "Power-cycling server chassis $(host_bmc_label "$chassis_index") so the cleared restriction takes effect"
-      ;;
-    privileged)
-      # The ARM side already reads PRIVILEGED while the host read
-      # RESTRICTED, so the host view has not converged yet; a cycle makes
-      # it (and is required anyway when the restriction used --disable_*
-      # flags).
-      log "The DPU OS already reads PRIVILEGED; power-cycling server chassis $(host_bmc_label "$chassis_index") so the host-side view converges"
-      ;;
-    *)
-      die "Could not clear the Zero Trust host restriction on the DPU of node ${restricted_node} over SSH (see the warnings above). $(dpu_unrestrict_instructions)"
-      ;;
-  esac
-  chassis_graceful_power_cycle "$chassis_index"
-  DPU_TRUST_RECOVERED_CHASSIS+=" $chassis_index "
-  log "Recovery complete; the node boots back up, DPF retries provisioning, and the wait loop keeps watching"
-  return 0
-}
-
-# Prints the manual procedure for clearing the Zero Trust host restriction.
-# Embedded in die messages so every failure path explains the same,
-# complete steps.
-dpu_unrestrict_instructions() {
-  printf 'Clear it manually: set DPU<n>_OOB_IP in .env for that DPU and re-run make workers so the installer does this itself, or on the DPU OS run: sudo mlxprivhost -d /dev/mst/<pciconf device> p — then power-cycle the chassis (graceful shutdown, brief pause, power on) and re-run make workers.'
-}
-
-# Prints the DPU serial (DPUDevice name) DPF associates with the given
-# worker node, or nothing when no DPUDevice has been discovered for it yet.
-dpu_serial_for_node() {
-  local node="$1"
-  command -v oc >/dev/null 2>&1 || return 0
-  command -v python3 >/dev/null 2>&1 || return 0
-  oc get dpudevices -n dpf-operator-system -o json 2>/dev/null | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-for item in data.get("items", []):
-    labels = item["metadata"].get("labels") or {}
-    if labels.get("provisioning.dpu.nvidia.com/dpunode-name") == sys.argv[1]:
-        print(item["metadata"]["name"])
-        break
-' "$node" 2>/dev/null || true
-}
-
-# Prints the DMS pod name DPF runs on the given node, or nothing.
-dms_pod_for_node() {
-  local node="$1" pair
-  while read -r pair; do
-    if [[ "${pair%% *}" == "$node" ]]; then
-      printf '%s' "${pair#* }"
-      return 0
-    fi
-  done < <(dms_pods)
-  return 0
-}
-
-# Prints every IPv4 address the DPU OS announces on its RShim console login
-# banner (one per line, e.g. "oob_net0: 10.6.136.222" or an uplink address),
-# by failing logins on the console until getty recycles and reprints its
-# banner (the addresses are not echoed before that). Best effort: prints
-# nothing when the DMS pod, its rshim container, or the console is
-# unavailable.
-dpu_console_ips() {
-  local node="$1" pod
-  pod="$(dms_pod_for_node "$node")"
-  [[ -n "$pod" ]] || return 0
-  oc exec -n dpf-operator-system "$pod" -c rshim -- sh -c '
-exec 3<>/dev/rshim0/console 2>/dev/null || exit 0
-( sleep 1; i=0; while [ $i -lt 8 ]; do printf "zz\n" >&3; sleep 2; i=$((i+1)); done ) &
-timeout 18 cat <&3
-' 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | sort -u || true
-}
-
-# Waits until the DPU OS's sshd answers SSH at the given address, up to
-# timeout_s seconds. The DPU OS boots minutes after the chassis (and its
-# BMC) power on, so callers that need to reach it right after a power-on
-# must wait for it instead of treating it as unreachable.
-dpu_wait_dpu_os_ssh() {
-  local oob_ip="$1" timeout_s="$2" key="${SSH_KEY:-}" start=$SECONDS
-  [[ "$key" == *.pub ]] && key="${key%.pub}"
-  [[ -n "$key" && -f "$key" ]] || return 1
-  while true; do
-    if ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=no \
-      -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 "core@${oob_ip}" true >/dev/null 2>&1; then
-      return 0
-    fi
-    ((SECONDS - start >= timeout_s)) && return 1
-    sleep 15
-  done
-}
-
-# Runs the documented Zero Trust host-restriction removal on the DPU OS over
-# SSH (as the RHCOS 'core' user with the cluster SSH_KEY, which the
-# provisioner bakes into the DPU OS ignition, so this works without extra
-# credentials). Prints "cleared" when the DPU was RESTRICTED and now reads
-# PRIVILEGED, "privileged" when it already read PRIVILEGED, and nothing
-# when SSH failed or the installed DPU OS has no MFT tools. Never trusts
-# the command's success blindly: the resulting level is re-read and
-# verified.
-dpu_unrestrict_via_ssh() {
-  local oob_ip="$1" out before after key="${SSH_KEY:-}"
-  [[ -n "$oob_ip" ]] || return 0
-  # SSH_KEY points at the public key (it feeds the ssh-key secret); ssh
-  # needs the private half sitting next to it.
-  [[ "$key" == *.pub ]] && key="${key%.pub}"
-  [[ -n "$key" && -f "$key" ]] || return 0
-  out="$(ssh -i "$key" \
-    -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-    -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
-    "core@${oob_ip}" '
-dev=$(ls /dev/mst/*pciconf* 2>/dev/null | head -n1)
-if [ -z "$dev" ]; then
-  command -v mst >/dev/null 2>&1 && sudo mst start >/dev/null 2>&1
-  dev=$(ls /dev/mst/*pciconf* 2>/dev/null | head -n1)
-fi
-[ -n "$dev" ] || { echo NO_MST; exit 1; }
-sudo mlxprivhost -d "$dev" q 2>/dev/null | sed -n "s/^level[[:space:]]*:[[:space:]]*//p"
-sudo mlxprivhost -d "$dev" p >/dev/null 2>&1 || { echo UNRESTRICT_FAILED; exit 1; }
-sudo mlxprivhost -d "$dev" q 2>/dev/null | sed -n "s/^level[[:space:]]*:[[:space:]]*//p"
-' 2>/dev/null || true)"
-  before="$(sed -n '1p' <<<"$out")"
-  after="$(sed -n '2p' <<<"$out")"
-  case "$out" in
-    *NO_MST* | *UNRESTRICT_FAILED*)
-      log "WARNING: the DPU OS at ${oob_ip} could not clear the restriction (no MFT tools on the installed image, or mlxprivhost failed)"
-      return 0
-      ;;
-  esac
-  if [[ "$before" == "RESTRICTED" && "$after" == "PRIVILEGED" ]]; then
-    printf 'cleared'
-    return 0
-  fi
-  if [[ "$before" == "PRIVILEGED" ]]; then
-    printf 'privileged'
-    return 0
-  fi
-  return 0
-}
-
-# Tries the SSH un-restrict for the DPU of the given worker node: first the
-# explicitly configured DPU<n>_OOB_IP, then every address the DPU OS
-# announces on its console banner. Prints the first "cleared"/"privileged"
-# result, or nothing when every attempt failed (each attempt logs why).
-dpu_try_unrestrict() {
-  local node="$1" serial oob_ip ip result
-  serial="$(dpu_serial_for_node "$node")"
-  if [[ -n "$serial" ]]; then
-    oob_ip="$(dpu_oob_ip_for_serial "$serial")"
-    if [[ -n "$oob_ip" ]]; then
-      result="$(dpu_unrestrict_via_ssh "$oob_ip" || true)"
-      if [[ -n "$result" ]]; then
-        printf '%s' "$result"
-        return 0
-      fi
-    fi
-  fi
-  while IFS= read -r ip; do
-    [[ -n "$ip" ]] || continue
-    result="$(dpu_unrestrict_via_ssh "$ip" || true)"
-    if [[ -n "$result" ]]; then
-      printf '%s' "$result"
-      return 0
-    fi
-  done < <(dpu_console_ips "$node")
   return 0
 }
 
@@ -1973,20 +1695,6 @@ chassis_index_for_serial() {
   return 0
 }
 
-# Prints the DPU OS (oob_net0-style) address configured for the given DPU
-# serial (DPU<n>_OOB_IP), or nothing when it has no mapping.
-dpu_oob_ip_for_serial() {
-  local serial="$1" serial_var oob_var
-  while IFS= read -r serial_var; do
-    [[ -n "${!serial_var}" ]] || continue
-    [[ "${!serial_var}" == "$serial" ]] || continue
-    oob_var="${serial_var%_SERIAL}_OOB_IP"
-    printf '%s' "${!oob_var:-}"
-    return 0
-  done < <(list_dpu_serial_variables)
-  return 0
-}
-
 # Prints the chassis index (DPU<n>_HOST) the given DPU BMC IP is plugged
 # into, or nothing when it has no mapping.
 chassis_index_for_dpu_bmc_ip() {
@@ -2027,26 +1735,20 @@ chassis_indexes_for_dpu_nodes() {
 # generations).
 ZT_HOST_RSHIM_PATH="redfish/v1/Systems/Bluefield/Oem/Nvidia"
 ZT_HOST_RSHIM_SET_PATH="${ZT_HOST_RSHIM_PATH}/Actions/HostRshim.Set"
-# Host privilege controls on DPU BMC firmware >= v26.01 live in the Redfish
-# HostPrivilegeConfig document under the network adapter: a
-# PrivilegeSettings map of the eight granular controls plus a PrivilegeMode
-# preset, with a /Settings sibling carrying the pending (requested, not yet
-# in force) values; both are written with PATCH and applied at the next
-# chassis power cycle. BMC firmware older than v26.01 exposed only the
-# Connectx/ExternalHostPrivileges map — that write path is no longer
-# supported; on such firmware the installer skips the BMC privilege layer
-# with a warning (the BFB_BMC_FW preflight check explains the upgrade) and
-# the ARM-side mlxprivhost recovery plus the workers-phase DMS check remain
-# the enforcement safety nets. Host RShim is available on every firmware
-# generation.
+# Host privilege controls live in the Redfish HostPrivilegeConfig
+# document under the network adapter: a PrivilegeSettings map of the eight
+# granular controls plus a PrivilegeMode preset, with a /Settings sibling
+# carrying the pending (requested, not yet in force) values; both are
+# written with PATCH and applied at the next chassis power cycle. The
+# schema is required — the installer has no fallback write path.
 ZT_PRIVILEGE_CONFIG_PATH="redfish/v1/Chassis/Card1/NetworkAdapters/NvidiaNetworkAdapter/Oem/Nvidia/HostPrivilegeConfig"
 
 # Prints "config" when the DPU BMC firmware exposes the Redfish
-# HostPrivilegeConfig schema, or nothing when it does not (BMC firmware
-# older than v26.01, or a BMC that only 404s). Returns 1 when the privilege
-# document cannot be read (BMC unreachable, credentials rejected), which
-# callers treat as fatal. Warnings go to stderr: this function is called in
-# command substitution, so its stdout must carry only the schema.
+# HostPrivilegeConfig schema, or nothing when it does not. Returns 1 when
+# the privilege document cannot be read (BMC unreachable, credentials
+# rejected), which callers treat as fatal. Warnings go to stderr: this
+# function is called in command substitution, so its stdout must carry
+# only the schema.
 dpu_bmc_privilege_schema() {
   local bmc_ip="$1" response code
   response="$(dpu_bmc_redfish GET "https://${bmc_ip}/${ZT_PRIVILEGE_CONFIG_PATH}")"
@@ -2162,12 +1864,8 @@ check_dpu_nic_firmware() {
 # check_dpu_bmc_firmware <label> <bmc_ip>
 # Reads the DPU BMC's own firmware version over Redfish and compares it
 # against the BFB_BMC_FW pin. Best effort like the trust mode check: skipped
-# with a warning when the version cannot be read. A mismatch warns loudly —
-# the install can proceed on older BMC firmware, but the Redfish OOB
-# privilege schema (HostPrivilegeConfig) that the mode-switch automation
-# relies on was introduced in BMC v26.01, and on older firmware the mode
-# switch needs the fragile ARM-side SSH fallback that requires the ZT-era
-# DPU OS image with MFT tools to still be installed.
+# with a warning when the version cannot be read. A mismatch warns with the
+# manual update procedure.
 check_dpu_bmc_firmware() {
   local label="$1" bmc_ip="$2" version
   version="$(dpu_bmc_redfish_value "$bmc_ip" "redfish/v1/UpdateService/FirmwareInventory/BMC_Firmware" Version || true)"
@@ -2182,7 +1880,7 @@ check_dpu_bmc_firmware() {
   if [[ "$version" == "$BFB_BMC_FW" ]]; then
     log "${label} runs BMC firmware ${version}, matching BFB_BMC_FW"
   else
-    log "WARNING: ${label} runs BMC firmware ${version}, but BFB_BMC_FW pins ${BFB_BMC_FW}. On BMC firmware older than v26.01 the Redfish HostPrivilegeConfig schema does not exist, so the installer cannot reconcile the BMC privilege layer; the ARM-side mlxprivhost recovery and the workers-phase DMS check remain the enforcement safety nets on such firmware. Update the BMC (extract bf3-bmc-fw.fwpkg from a DOCA per-SKU fw-bundle, push it via UpdateService/update and activate it — a bfb re-provision converges the BMC back to the bundle's matched version), or correct BFB_BMC_FW if the pin is stale."
+    log "WARNING: ${label} runs BMC firmware ${version}, but BFB_BMC_FW pins ${BFB_BMC_FW}. Update the BMC (extract bf3-bmc-fw.fwpkg from a DOCA per-SKU fw-bundle, push it via UpdateService/update and activate it — a bfb re-provision converges the BMC back to the bundle's matched version), or correct BFB_BMC_FW if the pin is stale."
   fi
 }
 
@@ -2281,8 +1979,8 @@ print(",".join(match) if match else "none")
 # carries Zero Trust's host-isolating configuration. Prints nothing when
 # the state cannot be read. This reports only what the BMC was asked to
 # enforce: whether the DPU's NIC firmware actually enforces it is
-# observable only from the host (see dms_host_trust_level), after a real
-# chassis power cycle applied it.
+# observable only from the host, after a real chassis power cycle applied
+# it (see scripts/dpu-test.sh for a standalone bench check).
 dpu_bmc_host_trust_state() {
   local bmc_ip="$1" state mode
   state="$(dpu_bmc_redfish_value "$bmc_ip" "$ZT_HOST_RSHIM_PATH" HostRshim || true)"
@@ -2390,8 +2088,7 @@ prepare_dpu_for_zero_trust() {
       die "DPU BMC ${bmc_ip}: host privilege controls are not readable; no DPU BMC was changed"
     fi
     if [[ -z "$schema" ]]; then
-      log "DPU BMC ${bmc_ip}: firmware predates the Redfish HostPrivilegeConfig schema (older than v26.01); no privilege controls to reset — the host RShim handling below still runs"
-      continue
+      die "DPU BMC ${bmc_ip}: the Redfish HostPrivilegeConfig schema was not found, so the privilege controls cannot be reset. The installer requires DPU BMC firmware with the schema; update the BMC (see the BFB_BMC_FW preflight warning)."
     fi
     in_force="$(dpu_bmc_host_privilege_controls "$bmc_ip" force enabled || true)"
     pending="$(dpu_bmc_host_privilege_controls "$bmc_ip" settings enabled || true)"
@@ -2508,30 +2205,21 @@ prepare_dpu_for_zero_trust() {
   log "DPU hardware prepared for zero-trust provisioning"
 }
 
-# Turns host access back on after a Zero Trust install, undoing both layers
-# of its hardware changes. Zero Trust disables host RShim through the DPU
-# BMC and restricts the host with mlxprivhost; a host-trusted install needs
-# the DPU OS installed from the host over RShim with the host unrestricted.
-# The two layers need different treatment:
-# - The BMC layer (host RShim + host privilege controls) is rewritten over
-#   Redfish and applied by a chassis power cycle.
-# - The mlxprivhost restriction is latched by the DPU's ARM CPU and survives
-#   every BMC setting and power cycle. It is cleared by running
-#   'mlxprivhost ... p' on the DPU OS itself, which this function attempts
-#   over SSH (core@DPU<n>_OOB_IP with the cluster SSH_KEY) while the Zero
-#   Trust-era DPU OS — which ships the MFT tools and the cluster key via its
-#   ignition — is still installed: the workers phase reimages the DPU right
-#   after this, and the replacement image carries no MFT tools.
-# Unless every BMC already grants host access and every reachable DPU OS
-# already reads PRIVILEGED, the chassis is power-cycled at the end
-# (graceful shutdown with a pause in Off) and each DPU BMC is re-read to
-# confirm its configuration survived. The chassis ends powered on; the
-# workers phase (BareMetalHost) provisions from there and verifies the
-# enforced state (see ensure_dpus_host_unrestricted).
+# Turns host access back on after a Zero Trust install, undoing its
+# hardware changes over the DPU BMC alone. Zero Trust disables host RShim
+# and restricts the host through the NIC's persistent configuration; a
+# host-trusted install needs the DPU OS installed from the host over RShim
+# with the host unrestricted. Both are restored by rewriting host RShim
+# (the HostRshim.Set action) and the privilege configuration (the
+# Privileged preset) through each known DPU BMC, then power-cycling the
+# chassis so the pending writes take effect — on healthy hardware this
+# clears the NIC-enforced restriction as well (verified end to end). The
+# chassis ends powered on and the workers phase (BareMetalHost) provisions
+# from there. A restore that did not take surfaces as a stall in DPF's
+# Initialize Interface phase; the manual Redfish procedure is in the
+# 'Returning to host-trusted after Zero Trust' section of README.md.
 prepare_dpu_for_host_trusted() {
   local bmc_ips bmc_ip schema state mode trusted=true
-  local serial_var serial oob_ip unrestrict serial_with_oob=false
-  local arm_cleared_any=false
   local -a failed=()
   log "Preparing the DPU hardware for host-trusted provisioning"
 
@@ -2554,7 +2242,7 @@ prepare_dpu_for_host_trusted() {
     if ! schema="$(dpu_bmc_privilege_schema "$bmc_ip")"; then
       die "DPU BMC ${bmc_ip}: host privilege controls are not readable; no DPU BMC was changed"
     fi
-    [[ -n "$schema" ]] || die "DPU BMC ${bmc_ip}: firmware predates the Redfish HostPrivilegeConfig schema (older than v26.01), so the BMC privilege layer cannot be restored or verified. Update the BMC firmware (see the BFB_BMC_FW preflight warning), or turn host RShim back on manually with POST '{\"HostRshim\":\"Enabled\"}' to https://${bmc_ip}/${ZT_HOST_RSHIM_SET_PATH} and rely on the ARM-side mlxprivhost recovery"
+    [[ -n "$schema" ]] || die "DPU BMC ${bmc_ip}: the Redfish HostPrivilegeConfig schema was not found, so the BMC privilege layer cannot be restored or verified. The installer requires DPU BMC firmware with the schema; update the BMC (see the BFB_BMC_FW preflight warning)."
     dpu_bmc_read_key_with_retry "$bmc_ip" "$ZT_HOST_RSHIM_PATH" HostRshim '^(Enabled|Disabled)$' state || true
     if [[ "$state" != "Enabled" && "$state" != "Disabled" ]]; then
       die "DPU BMC ${bmc_ip}: HostRshim reads '${state:-no answer}'; no DPU BMC was changed"
@@ -2567,50 +2255,7 @@ prepare_dpu_for_host_trusted() {
     [[ "$state" == "Enabled" && "$mode" == "Privileged" ]] || trusted=false
   done <<<"$bmc_ips"
 
-  # The BMC documents only reflect what was requested. The enforced Zero
-  # Trust host restriction is latched by the DPU's ARM CPU with mlxprivhost
-  # and survives every BMC setting and power cycle; clearing it requires
-  # 'mlxprivhost ... p' on the DPU OS itself, run here over SSH while the
-  # Zero Trust-era DPU OS (which ships the MFT tools and the cluster SSH
-  # key via its ignition) is still installed — the workers phase below
-  # reimages the DPU, and the replacement image carries no MFT tools. Only
-  # possible when DPU<n>_OOB_IP addresses the DPU OS in .env; otherwise the
-  # workers phase detects the leftover restriction after the reimage and
-  # explains the manual procedure.
-  serial_with_oob=false
-  while IFS= read -r serial_var; do
-    serial="${!serial_var:-}"
-    [[ -n "$serial" ]] || continue
-    oob_ip="$(dpu_oob_ip_for_serial "$serial")"
-    [[ -n "$oob_ip" ]] || continue
-    serial_with_oob=true
-    # The chassis was just powered on above, and only the DPU BMC was
-    # awaited; the DPU OS boots minutes after it. The un-restrict needs the
-    # OS's sshd (and, on ZT-era images, its MFT tools), so wait for it
-    # before declaring the ARM-side restriction un-clearable.
-    if ! dpu_wait_dpu_os_ssh "$oob_ip" 300; then
-      log "WARNING: DPU ${serial}: the DPU OS at ${oob_ip} did not answer SSH within 300s (still booting, or the installed DPU OS image configures no OOB interface — the host-trusted flow's image does not). The workers phase re-checks the enforced level on its own and recovers if needed"
-      continue
-    fi
-    unrestrict="$(dpu_unrestrict_via_ssh "$oob_ip" || true)"
-    case "$unrestrict" in
-      cleared)
-        log "DPU ${serial}: ARM-side host restriction was RESTRICTED, now PRIVILEGED"
-        arm_cleared_any=true
-        ;;
-      privileged)
-        log "DPU ${serial}: ARM-side host restriction already PRIVILEGED"
-        ;;
-      *)
-        log "WARNING: DPU ${serial}: could not clear the ARM-side host restriction over SSH to ${oob_ip}; the workers phase retries clearance on its own discovery"
-        ;;
-    esac
-  done < <(list_dpu_serial_variables)
-  if [[ "$serial_with_oob" == false ]]; then
-    log "No DPU<n>_OOB_IP is configured; skipping the ARM-side host restriction check (set it in .env to automate clearing the Zero Trust mlxprivhost restriction)"
-  fi
-
-  if [[ "$trusted" == true && "$arm_cleared_any" == false ]]; then
+  if [[ "$trusted" == true ]]; then
     log "Every DPU BMC already has host RShim Enabled and host privilege fully granted in force; nothing to restore"
     log "DPU hardware prepared for host-trusted provisioning"
     return 0
@@ -2640,14 +2285,12 @@ prepare_dpu_for_host_trusted() {
     fi
   fi
 
-  # Power cycle so the requested BMC settings and the cleared ARM-side
-  # restriction both take effect: the restore state stays latched until
-  # the DPU actually loses power. A graceful shutdown with a pause in Off
-  # (chassis_graceful_power_cycle) is used because a bare Redfish
-  # PowerCycle can be too brief for the DPU to fully reset. Without this,
-  # DPF stalls in Initialize Interface (flint MFE_NO_FLASH_DETECTED); the
-  # workers phase (see ensure_dpus_host_unrestricted) verifies the enforced
-  # state and fails fast if the cycle did not clear it.
+  # Power cycle so the requested BMC settings take effect: they stay
+  # pending until the DPU actually loses power. A graceful shutdown with a
+  # pause in Off (chassis_graceful_power_cycle) is used because a bare
+  # Redfish PowerCycle can be too brief for the DPU to fully reset. Without
+  # this, DPF stalls in Initialize Interface (flint MFE_NO_FLASH_DETECTED)
+  # until DPU_READY_TIMEOUT.
   local host_index trust trust_start
   log "Power-cycling all ${WORKER_COUNT} chassis to apply the restored host access"
   for ((host_index = 1; host_index <= WORKER_COUNT; host_index++)); do
@@ -2674,10 +2317,6 @@ prepare_dpu_for_host_trusted() {
     log "DPU BMC ${bmc_ip}: host RShim Enabled and host privilege Privileged verified in force after the power cycle"
   done <<<"$bmc_ips"
   log "DPU hardware prepared for host-trusted provisioning"
-  # No guard priming here: this cycle applied the BMC layer only. The
-  # workers loop's recovery (SSH un-restrict + its own cycle) stays
-  # available for a DPU whose ARM-side restriction could not be cleared
-  # above, which is the one case that still needs it.
 }
 
 # Preflight comparison of every known DPU BMC's host trust configuration
@@ -2693,8 +2332,7 @@ prepare_dpu_for_host_trusted() {
 # Best effort, like check_dpu_hardware_bmc: read failures never abort (a
 # fresh host-trusted install has its chassis powered off at preflight, so
 # the DPU BMCs legitimately may not answer yet), and unknown BMCs are
-# skipped. The enforced state on the host is verified separately by the
-# workers phase (ensure_dpus_host_unrestricted).
+# skipped.
 check_dpu_host_trust_mode() {
   local bmc_ips bmc_ip schema trust probe_code checked=0 warned=false
   command -v oc >/dev/null 2>&1 || return 0
@@ -2722,8 +2360,7 @@ check_dpu_host_trust_mode() {
     check_dpu_bmc_firmware "DPU BMC ${bmc_ip}" "$bmc_ip"
     schema="$(dpu_bmc_privilege_schema "$bmc_ip" || true)"
     if [[ -z "$schema" ]]; then
-      log "WARNING: DPU BMC ${bmc_ip} answered but its firmware predates the Redfish HostPrivilegeConfig schema (older than v26.01), so its trust configuration cannot be compared; skipping its mode check"
-      continue
+      die "DPU BMC ${bmc_ip} answered but the Redfish HostPrivilegeConfig schema was not found. The installer requires DPU BMC firmware with the schema; update the BMC (see the BFB_BMC_FW preflight warning)."
     fi
     trust="$(dpu_bmc_host_trust_state "$bmc_ip" || true)"
     if [[ -z "$trust" ]]; then
@@ -2737,7 +2374,7 @@ check_dpu_host_trust_mode() {
       fi
     else
       if [[ "$trust" == "restricted" ]]; then
-        log "WARNING: DPU BMC ${bmc_ip} still carries Zero Trust's host restriction (hardware last ran Zero Trust). 'make workers' restores host RShim and host privilege, clears the ARM-latched mlxprivhost restriction over SSH, and power-cycles its chassis before provisioning; a DPU that somehow stays restricted is recovered the same way mid-provisioning (HT_AUTO_POWER_CYCLE)."
+        log "WARNING: DPU BMC ${bmc_ip} still carries Zero Trust's host restriction (hardware last ran Zero Trust). 'make workers' restores host RShim and host privilege through the DPU BMC and power-cycles its chassis before provisioning; a DPU that somehow stays restricted is caught by the workers-phase DMS check, which fails fast with the manual procedure."
         warned=true
       fi
     fi
