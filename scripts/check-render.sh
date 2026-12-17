@@ -25,8 +25,9 @@ render_all
 for flavor_name in dpuflavor-9000.yaml dpuflavor-1500.yaml; do
   flavor="${GENERATED_DIR}/dpu-services/${flavor_name}"
   grep -F -q "NUM_OF_VFS=${NUM_VFS}" "$flavor" || die "DPUFlavor NUM_VFS was not rendered in ${flavor_name}"
-  grep -F -q 'other_config:$1' "$flavor" || die "DPUFlavor shell script lost \$1 in ${flavor_name}"
+  grep -F -q 'other_config:doca-init=true' "$flavor" || die "DPUFlavor shell script lost its other_config lines in ${flavor_name}"
   grep -F -q '"$@"' "$flavor" || die "DPUFlavor shell script lost \$@ in ${flavor_name}"
+  grep -F -q -- '--no-wait' "$flavor" || die "DPUFlavor ovs-vsctl helper lost --no-wait in ${flavor_name}"
   if grep -F -q 'NUM_OF_VFS=${NUM_VFS}' "$flavor"; then
     die "DPUFlavor still contains an unsubstituted NUM_VFS in ${flavor_name}"
   fi
