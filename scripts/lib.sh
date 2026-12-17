@@ -1641,6 +1641,7 @@ power_cycle_zero_trust_chassis() {
   local host_index
   (($# > 0)) || die "power_cycle_zero_trust_chassis requires at least one chassis index"
   log "Power-cycling chassis $* to apply the pending DPU BMC configuration"
+  dpu_arms_graceful_shutdown_for_chassis "$@"
   for host_index in "$@"; do
     chassis_reset "$host_index" PowerCycle
   done
@@ -1652,6 +1653,7 @@ power_cycle_zero_trust_chassis() {
 # back on. Redfish PowerCycle alone can be too brief for the DPU to reset.
 chassis_graceful_power_cycle() {
   local host_index="$1"
+  dpu_arms_graceful_shutdown_for_chassis "$host_index"
   chassis_reset "$host_index" GracefulShutdown
   if ! chassis_wait_state "$host_index" Off 120; then
     chassis_reset "$host_index" ForceOff
@@ -1662,6 +1664,117 @@ chassis_graceful_power_cycle() {
   chassis_reset "$host_index" On
   chassis_wait_state "$host_index" On "$WAIT_SHORT" \
     || die "Server chassis $(host_bmc_label "$host_index") did not come back after the power cycle"
+}
+
+# DPU BMC Redfish path for the Arm's compute system: the eBMC models the
+# DPU Arm as a Redfish ComputerSystem named "Bluefield" (the schema that
+# carries the Reset actions and PowerState we use here). The Arm OS is
+# powered by the server chassis: cutting chassis power while it runs
+# can corrupt its filesystem (RHCOS uses XFS and runs no fsck during early
+# boot), so every chassis power cycle must first shut the Arm down through
+# the DPU BMC.
+ZT_DPU_ARM_SYSTEM_PATH="redfish/v1/Systems/Bluefield"
+
+# Prints "<PowerState> <Status.State>" for the DPU Arm behind a DPU BMC
+# (e.g. "On Enabled" while it runs, "Paused StandbyOffline" once it is
+# off), or nothing when the BMC did not answer. The pair identifies the
+# off state unambiguously: Paused alone is also reported while a
+# GracefulShutdown is still draining.
+dpu_arm_power_state() {
+  local bmc_ip="$1" response code body
+  response="$(dpu_bmc_redfish GET "https://${bmc_ip}/${ZT_DPU_ARM_SYSTEM_PATH}" "")"
+  code="$(bmc_redfish_code "$response")"
+  body="$(bmc_redfish_body "$response")"
+  [[ "$code" =~ ^2 && -n "$body" ]] || return 1
+  printf '%s\n' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("PowerState",""), (d.get("Status") or {}).get("State",""))' 2>/dev/null
+}
+
+# Sends one Redfish ResetType (GracefulShutdown, GracefulRestart, ForceOff,
+# ...) to the DPU Arm. Dies when the DPU BMC cannot be reached or rejects
+# the request.
+dpu_arm_reset() {
+  local bmc_ip="$1" reset_type="$2" response code body reset_path
+  response="$(dpu_bmc_redfish GET "https://${bmc_ip}/${ZT_DPU_ARM_SYSTEM_PATH}" "")"
+  code="$(bmc_redfish_code "$response")"
+  body="$(bmc_redfish_body "$response")"
+  [[ "$code" =~ ^2 ]] || die "DPU BMC ${bmc_ip} Redfish ${ZT_DPU_ARM_SYSTEM_PATH} returned HTTP ${code}"
+  reset_path="$(printf '%s\n' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(((d.get("Actions") or {}).get("#ComputerSystem.Reset") or {}).get("target",""))' 2>/dev/null)"
+  [[ -n "$reset_path" ]] || die "DPU BMC ${bmc_ip} has no Redfish reset action for the Arm"
+  log "Sending ${reset_type} to the DPU Arm at ${bmc_ip}"
+  response="$(dpu_bmc_redfish POST "https://${bmc_ip}${reset_path}" "{\"ResetType\":\"${reset_type}\"}")"
+  code="$(bmc_redfish_code "$response")"
+  [[ "$code" =~ ^2 ]] || die "${reset_type} request to DPU BMC ${bmc_ip} returned HTTP ${code}"
+}
+
+# Polls a DPU Arm until it reports Paused with Status.State StandbyOffline,
+# up to timeout_s seconds. Returns 1 (does not die) on timeout so callers
+# decide how to fail. Polls every 10s — sparser than the chassis polls on
+# purpose: the eBMC's Redfish daemon can hang under sustained polling
+# (see restart_bmcweb).
+dpu_arm_wait_standby() {
+  local bmc_ip="$1" timeout_s="$2"
+  local start=$SECONDS state=""
+  while [[ "$state" != "Paused StandbyOffline" ]]; do
+    if ((SECONDS - start >= timeout_s)); then
+      log "WARNING: DPU Arm ${bmc_ip} did not reach StandbyOffline within ${timeout_s}s (last state '${state:-unknown}')"
+      return 1
+    fi
+    sleep 10
+    state="$(dpu_arm_power_state "$bmc_ip" || true)"
+  done
+  log "DPU Arm ${bmc_ip} is off (Paused / StandbyOffline)"
+  return 0
+}
+
+# Shuts the DPU Arm down through its BMC so the chassis power cycle that
+# follows cannot corrupt the Arm OS (RHCOS/XFS runs no fsck during early
+# boot; DPF's reboot contract puts the Arm shutdown on the external entity
+# performing the power cycle). A no-op when the Arm is already off. Dies
+# when the Arm cannot be shut down: cutting chassis power past that point
+# is exactly the corruption path this prevents, so the operator must
+# intervene and re-run.
+dpu_arm_graceful_shutdown() {
+  local bmc_ip="$1"
+  local state
+  state="$(dpu_arm_power_state "$bmc_ip" || true)"
+  if [[ "$state" == "Paused StandbyOffline" ]]; then
+    log "DPU Arm ${bmc_ip} is already off; nothing to shut down"
+    return 0
+  fi
+  dpu_arm_reset "$bmc_ip" GracefulShutdown
+  dpu_arm_wait_standby "$bmc_ip" "${WAIT_DPU_ARM_SHUTDOWN:-300}" \
+    || die "DPU Arm ${bmc_ip} did not shut down gracefully. Shut it down by hand (ssh root@${bmc_ip} 'systemctl poweroff', or POST GracefulShutdown to https://${bmc_ip}/${ZT_DPU_ARM_SYSTEM_PATH}), then re-run this step; cutting the chassis power while the Arm is up risks corrupting its filesystem."
+}
+
+# Shuts down every DPU Arm hosted by the given chassis indexes, so the
+# chassis power cycle that follows never cuts power to a running Arm OS.
+# DPU<n>_HOST maps DPU n to its chassis; a DPU without a mapping is shut
+# down as well when every configured chassis is being cycled (the power
+# cut reaches it wherever it sits), and is otherwise named in a warning —
+# map it with DPU<n>_HOST to make the shutdown guarantee hold.
+dpu_arms_graceful_shutdown_for_chassis() {
+  (($# > 0)) || return 0
+  local index bmc_ip all=false
+  local -A want=()
+  for index; do want["$index"]=1; done
+  ((${#want[@]} >= WORKER_COUNT)) && all=true
+  local -a unmapped=()
+  while IFS= read -r bmc_ip; do
+    [[ -n "$bmc_ip" ]] || continue
+    index="$(chassis_index_for_dpu_bmc_ip "$bmc_ip")"
+    if [[ -z "$index" ]]; then
+      if [[ "$all" == true ]]; then
+        dpu_arm_graceful_shutdown "$bmc_ip"
+      else
+        unmapped+=("$bmc_ip")
+      fi
+      continue
+    fi
+    [[ -n "${want[$index]:-}" ]] && dpu_arm_graceful_shutdown "$bmc_ip"
+  done < <(list_zero_trust_dpu_bmc_ips)
+  if ((${#unmapped[@]} > 0)); then
+    log "WARNING: DPU BMC ${unmapped[*]} has no DPU<n>_HOST chassis mapping, so its Arm was not shut down before the chassis power cycle; set DPU<n>_HOST to map it (cutting chassis power while the Arm runs risks corrupting its filesystem)"
+  fi
 }
 
 # Prints the DPU BMC addresses this install knows about, one per line: the
