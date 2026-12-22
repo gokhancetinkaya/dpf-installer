@@ -27,7 +27,15 @@ for flavor_name in dpuflavor-9000.yaml dpuflavor-1500.yaml; do
   grep -F -q "NUM_OF_VFS=${NUM_VFS}" "$flavor" || die "DPUFlavor NUM_VFS was not rendered in ${flavor_name}"
   grep -F -q 'other_config:doca-init=true' "$flavor" || die "DPUFlavor shell script lost its other_config lines in ${flavor_name}"
   grep -F -q '"$@"' "$flavor" || die "DPUFlavor shell script lost \$@ in ${flavor_name}"
+  # Upstream DPF trusted-mode script signature (cleanup), plus our one
+  # necessary divergence: --no-wait and no openvswitch restart (the restart
+  # breaks p0 re-binding on the RHCOS-based DPU OS; see the flavor script's
+  # inline comment).
+  grep -F -q 'del-dp system@ovs-system' "$flavor" || die "DPUFlavor OVS script lost the upstream cleanup (del-dp) in ${flavor_name}"
   grep -F -q -- '--no-wait' "$flavor" || die "DPUFlavor ovs-vsctl helper lost --no-wait in ${flavor_name}"
+  if grep -F -q 'systemctl restart openvswitch' "$flavor"; then
+    die "DPUFlavor OVS script restarts openvswitch in ${flavor_name} (breaks p0 re-binding on the RHCOS-based DPU OS)"
+  fi
   if grep -F -q 'NUM_OF_VFS=${NUM_VFS}' "$flavor"; then
     die "DPUFlavor still contains an unsubstituted NUM_VFS in ${flavor_name}"
   fi
